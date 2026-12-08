@@ -12,9 +12,9 @@
 --     session (/nvim) and pushes requests into it; other agents pair by
 --     listening with wait_for_request;
 --   - otherwise by session.mode: "start" a new agent for it (one session per
---     Neovim, or one agent per request without a session), "pair" (wait
---     for an agent and say how to pair one), or "ask" which;
---   - with agent = "axo", to an Axo Session.
+--     Neovim, or one agent per request without a session), "pair" (wait until
+--     an agent pairs and show how), or "ask" which;
+--   - when the agent is "axo", to an Axo Session.
 
 local agents = require("agent_mode.agents")
 local answer = require("agent_mode.answer")
@@ -39,6 +39,7 @@ M.defaults = defaults
 M.last = nil
 
 --- The plugin's folder, and the MCP server agents talk to Neovim through.
+-- semguard: -lua/no-debug-lib -- resolve the plugin's root directory
 local ROOT = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(vim.fs.normalize(debug.getinfo(1, "S").source:sub(2)))))
 M.mcp_server = vim.fs.joinpath(ROOT, "bin", "nvim-mcp")
 M.pi_extension = vim.fs.joinpath(ROOT, "pi", "pi-nvim.ts")
@@ -49,6 +50,7 @@ local contexts = {} -- what tools act on, by id: requests and get_context snapsh
 local conversation = nil -- the conversation requests continue
 local session_queue = {} -- requests waiting for the conversation
 local session_busy = false
+local session_request = nil -- the request currently holding the serialized session
 local axo_queue = {} -- delegated requests waiting for the one in flight
 local axo_busy = false
 
@@ -62,6 +64,44 @@ local attached_seen = nil -- when a listening agent last asked for a request
 ---@type { agent: string, channel: integer, timer: uv.uv_timer_t }|nil
 local paired = nil -- an agent that paired with the pair tool
 local attached_introduced = false -- the paired or listening agent had the intro
+local trace_fn = nil -- optional lifecycle observer for spock trace conformance tests
+local trace_muted = false
+
+local function trace_snapshot()
+  local sq, aq, ws = {}, {}, {}
+  for _, r in ipairs(session_queue) do
+    sq[#sq + 1] = r.id
+  end
+  for _, r in ipairs(attach_queue) do
+    aq[#aq + 1] = r.id
+  end
+  for _, w in ipairs(waiters) do
+    if w.channel then
+      ws[#ws + 1] = w.channel
+    end
+  end
+  return {
+    session_active = session_request and session_request.id or nil,
+    session_queue = sq,
+    paired = paired and paired.channel or nil,
+    waiters = ws,
+    attach_queue = aq,
+    attached_request = attached_request and attached_request.id or nil,
+    attached_agent = attached_channel,
+  }
+end
+
+local function trace_step(action, args)
+  if trace_fn and not trace_muted then
+    trace_fn(action, args, trace_snapshot())
+  end
+end
+
+--- Register an internal observer of lifecycle state transitions (used by spock trace tests).
+--- @param fn (fun(action: string, args: any[], state: table))|nil
+function M._set_trace(fn)
+  trace_fn = fn
+end
 
 local function notify(message, level)
   vim.notify("agent-mode: " .. message, level or vim.log.levels.INFO)
@@ -193,12 +233,9 @@ local function show_answer(request, text)
   })
 end
 
-local start_next_delegated -- defined with the Axo flow below
-local start_next_in_session -- defined with start_agent
-local deliver -- defined with attached agents
-local reload_changed -- defined next to sync_from_disk
+local flow = {} -- mutually recursive lifecycle helpers
 
-local function finish(request, err)
+local function finish(request, err, trace_action)
   if request.finished then
     return
   end
@@ -211,17 +248,19 @@ local function finish(request, err)
       end
     end
   end
-  if attached_request == request then
+  local prev_attached_channel = nil
+  local was_attached = attached_request == request
+  if was_attached then
+    prev_attached_channel = attached_channel
     attached_request = nil
     attached_channel = nil
-    vim.schedule(deliver)
   end
   if request.stop then
     pcall(request.stop)
   end
   request.spinner:stop()
   if request.mtimes then
-    reload_changed(request.mtimes)
+    flow.reload_changed(request.mtimes)
   end
   request.log.error = err
   if err then
@@ -229,11 +268,24 @@ local function finish(request, err)
   end
   if request.delegated and request.sent then
     axo_busy = false
-    vim.schedule(start_next_delegated)
+    vim.schedule(flow.start_next_delegated)
   end
   if request.holds_session then
     session_busy = false
-    vim.schedule(start_next_in_session)
+    session_request = nil
+  end
+  if trace_action == "finish_paired" and prev_attached_channel then
+    trace_step("finish_paired", { prev_attached_channel, request.id })
+  elseif trace_action == "cancel" then
+    trace_step("cancel", { request.id })
+  elseif request.holds_session then
+    trace_step("finish_session", { request.id })
+  end
+  if was_attached then
+    vim.schedule(flow.deliver)
+  end
+  if request.holds_session then
+    vim.schedule(flow.start_next_in_session)
   end
   if request.on_done then
     request.on_done(err)
@@ -404,7 +456,7 @@ end
 
 --- Reload the buffers whose files changed on disk since `mtimes`: the
 --- agent's tools wrote them. Buffers with unsaved changes are left alone.
-reload_changed = function(mtimes)
+function flow.reload_changed(mtimes)
   for bufnr, before in pairs(mtimes) do
     if vim.api.nvim_buf_is_valid(bufnr) then
       local stat = vim.uv.fs_stat(vim.api.nvim_buf_get_name(bufnr))
@@ -552,7 +604,7 @@ local function start_agent(request)
 end
 
 --- Start the oldest request waiting for the session, if it is free.
-start_next_in_session = function()
+function flow.start_next_in_session()
   if session_busy then
     return
   end
@@ -561,10 +613,12 @@ start_next_in_session = function()
     return
   end
   if request.finished then
-    return start_next_in_session()
+    return flow.start_next_in_session()
   end
   session_busy = true
+  session_request = request
   request.holds_session = true
+  trace_step("start_next_in_session", { request.id })
   start_agent(request)
 end
 
@@ -602,7 +656,7 @@ local function paired_name()
 end
 
 --- Hand waiting requests to listening agents, one in flight at a time.
-deliver = function()
+function flow.deliver()
   prune_waiters()
   while not attached_request and #waiters > 0 and #attach_queue > 0 do
     local request = table.remove(attach_queue, 1)
@@ -623,6 +677,7 @@ deliver = function()
         request.log.prompt = render(request, nil, false, true) .. "\n\n" .. intro()
         attached_introduced = true
       end
+      trace_step("deliver", { waiter.channel, request.id })
       waiter.settle(request.log.prompt)
     end
   end
@@ -633,11 +688,12 @@ local function hand_to_attached(request)
   request.attached = true
   attach_queue[#attach_queue + 1] = request
   request.spinner:set_status(paired and ("queued for " .. paired.agent .. "…") or "waiting for an agent to pair…")
-  deliver()
+  trace_step("ask", { request.id })
+  flow.deliver()
 end
 
 --- Forget the paired agent; release its waiters and end orphaned work.
-local function unpair(reason)
+local function unpair(reason, trace_action)
   local old_channel = paired and paired.channel or nil
   if paired then
     paired.timer:stop()
@@ -646,6 +702,8 @@ local function unpair(reason)
   end
   paired = nil
   attached_introduced = false
+  local was_muted = trace_muted
+  trace_muted = true
   if old_channel then
     release_waiters(old_channel, "The user unpaired you from Neovim. Stop listening.")
   end
@@ -654,9 +712,16 @@ local function unpair(reason)
     finish(attached_request, "the paired agent went away")
   end
   if #waiters == 0 then
+    attached_seen = nil
     for _, request in ipairs(vim.list_slice(attach_queue, 1, #attach_queue)) do
       finish(request, "no agent is paired any more")
     end
+  end
+  trace_muted = was_muted
+  if trace_action == "disconnect_paired" and old_channel then
+    trace_step("disconnect_paired", { old_channel })
+  elseif trace_action == "unpair" and old_channel then
+    trace_step("unpair", {})
   end
 end
 
@@ -685,9 +750,15 @@ local function start_or_attach(request, choice)
   end
   if session_busy then
     request.spinner:set_status("queued behind another request…")
+    session_queue[#session_queue + 1] = request
+    trace_step("ask", { request.id })
+    return
   end
-  session_queue[#session_queue + 1] = request
-  start_next_in_session()
+  session_busy = true
+  session_request = request
+  request.holds_session = true
+  trace_step("ask", { request.id })
+  start_agent(request)
 end
 
 -- Tools -----------------------------------------------------------------------
@@ -734,9 +805,12 @@ end
 
 function tools.wait_for_request(args, done)
   -- Asking for the next request finishes the one this agent held before.
+  local was_muted = trace_muted
+  trace_muted = true
   if attached_request and not attached_request.finished and (attached_channel == nil or attached_channel == args._channel) then
     finish(attached_request, nil)
   end
+  trace_muted = was_muted
   attached_seen = vim.uv.now()
   local timeout = math.max(1, math.min(tonumber(args.timeout_seconds) or 300, 3600))
   local waiter = { settle = done, timer = assert(vim.uv.new_timer()), channel = args._channel }
@@ -752,7 +826,8 @@ function tools.wait_for_request(args, done)
       end
     end
   end))
-  deliver()
+  trace_step("wait_for_request", { args._channel })
+  flow.deliver()
 end
 
 function tools.get_context(args, done)
@@ -884,7 +959,7 @@ function tools.finish(args, done)
   end
   ctx.acted = true
   if ctx.spinner then
-    finish(ctx, nil)
+    finish(ctx, nil, "finish_paired")
   end
   done("Finished.")
 end
@@ -900,10 +975,13 @@ function tools.pair(args, done)
     local old_channel = paired.channel
     paired.timer:stop()
     paired.timer:close()
+    local was_muted = trace_muted
+    trace_muted = true
     release_waiters(old_channel, "The user unpaired you from Neovim. Stop listening.")
     if attached_request and not attached_request.finished and attached_channel == old_channel then
       finish(attached_request, "the paired agent was replaced")
     end
+    trace_muted = was_muted
   end
   local agent = type(args.agent) == "string" and args.agent ~= "" and args.agent or "an agent"
   local timer = assert(vim.uv.new_timer())
@@ -912,15 +990,16 @@ function tools.pair(args, done)
   -- The agent going away (pi quit) closes its channel.
   timer:start(2000, 2000, vim.schedule_wrap(function()
     if paired and paired.timer == timer and not channel_alive(channel) then
-      unpair("went away; unpaired")
+      unpair("went away; unpaired", "disconnect_paired")
     end
   end))
+  trace_step("pair", { channel })
   notify("paired with " .. agent .. "; requests at your cursor go to it")
   done(string.format("Paired with Neovim %s in %s.\n\n%s", vim.v.servername, vim.fn.fnamemodify(vim.fn.getcwd(), ":~"), intro()))
 end
 
 function tools.unpair(_, done)
-  unpair("unpaired")
+  unpair("unpaired", "unpair")
   done("Unpaired.")
 end
 
@@ -1040,7 +1119,7 @@ local function send_delegated(request)
   end)
 end
 
-start_next_delegated = function()
+function flow.start_next_delegated()
   if axo_busy then
     return
   end
@@ -1096,7 +1175,7 @@ function M.run(instruction, opts)
   if delegated then
     request.spinner:set_status(axo_busy and "queued behind another request…" or "sending…")
     axo_queue[#axo_queue + 1] = request
-    return start_next_delegated()
+    return flow.start_next_delegated()
   end
 
   request.spinner:set_status("asking the language servers…")
@@ -1121,7 +1200,7 @@ function M.cancel()
     return r.snapshot.bufnr == bufnr and current_row(r) == row
   end, requests)
   for _, request in ipairs(#here > 0 and here or M.requests()) do
-    finish(request, "cancelled")
+    finish(request, "cancelled", "cancel")
   end
 end
 

@@ -81,6 +81,37 @@ function H.run_agent(instruction, opts, timeout_ms)
   return result
 end
 
+--- Path to the spock binary if installed, or nil.
+function H.spock_bin()
+  if vim.fn.executable("spock") == 1 then
+    return "spock"
+  end
+  local local_bin = vim.fn.expand("~/.local/bin/spock")
+  if vim.fn.executable(local_bin) == 1 then
+    return local_bin
+  end
+  return nil
+end
+
+--- Pipe a JSONL trace into `spock trace` and fail the test if the run does
+--- not conform to `spec` / `model` (or fails coverage gates in `extra_args`).
+function H.check_spock_trace(spec, model, events, extra_args)
+  local spock = H.spock_bin()
+  H.truthy(spock, "spock binary is required for trace conformance tests")
+  local lines = {}
+  for _, ev in ipairs(events) do
+    lines[#lines + 1] = vim.json.encode(ev)
+  end
+  local argv = { spock, "trace", root .. "/" .. spec, "-", "--model", model }
+  vim.list_extend(argv, extra_args or {})
+  local res = vim.system(argv, { stdin = table.concat(lines, "\n") .. "\n", text = true }):wait()
+  H.eq(
+    0,
+    res.code,
+    string.format("spock trace failed (exit %d):\n%s\n%s", res.code, res.stdout or "", res.stderr or "")
+  )
+end
+
 function H.run()
   local failed = 0
   for _, t in ipairs(tests) do

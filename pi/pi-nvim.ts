@@ -26,6 +26,61 @@ const bridgePath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "n
 /** A Neovim running agent-mode, as it registers itself for nvim-mcp. */
 type Neovim = { address: string; cwd: string; pid: number; used_at?: number; file?: string };
 
+type JsonRpcMessage = {
+	id?: number;
+	result?: { content?: Array<{ text?: string }>; isError?: boolean };
+	error?: { message?: unknown };
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null;
+}
+
+function parseNeovim(value: unknown): Neovim | null {
+	if (!isRecord(value)) return null;
+	if (typeof value.address !== "string" || typeof value.cwd !== "string" || typeof value.pid !== "number") {
+		return null;
+	}
+	return {
+		address: value.address,
+		cwd: value.cwd,
+		pid: value.pid,
+		used_at: typeof value.used_at === "number" ? value.used_at : undefined,
+		file: typeof value.file === "string" ? value.file : undefined,
+	};
+}
+
+function parseJsonRpc(line: string): JsonRpcMessage | null {
+	const parsed: unknown = JSON.parse(line);
+	if (!isRecord(parsed)) return null;
+	const id = typeof parsed.id === "number" ? parsed.id : undefined;
+	const error = isRecord(parsed.error) ? { message: parsed.error.message } : undefined;
+	let result: JsonRpcMessage["result"];
+	if (isRecord(parsed.result)) {
+		const content = Array.isArray(parsed.result.content)
+			? parsed.result.content
+					.filter(isRecord)
+					.map((entry) => ({ text: typeof entry.text === "string" ? entry.text : undefined }))
+			: undefined;
+		result = { content, isError: parsed.result.isError === true };
+	}
+	return { id, result, error };
+}
+
+function extractLastAssistantReply(event: unknown): string | null {
+	if (!isRecord(event) || !Array.isArray(event.messages)) return null;
+	for (let i = event.messages.length - 1; i >= 0; i--) {
+		const message = event.messages[i];
+		if (!isRecord(message) || message.role !== "assistant") continue;
+		if (!Array.isArray(message.content)) return "";
+		return message.content
+			.filter((block): block is { type: string; text: string } => isRecord(block) && block.type === "text" && typeof block.text === "string")
+			.map((block) => block.text)
+			.join("");
+	}
+	return null;
+}
+
 function registry(): string {
 	const state = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
 	return join(state, process.env.NVIM_APPNAME ?? "nvim", "nvim-mcp", "servers");
@@ -51,8 +106,8 @@ function neovims(cwd: string): Neovim[] {
 	const found: Neovim[] = [];
 	for (const name of names) {
 		try {
-			const info = JSON.parse(readFileSync(join(registry(), name), "utf8")) as Neovim;
-			if (info.address && info.pid && alive(info.pid)) found.push(info);
+			const info = parseNeovim(JSON.parse(readFileSync(join(registry(), name), "utf8")));
+			if (info && alive(info.pid)) found.push(info);
 		} catch {
 			// a file being written, or not one of ours
 		}
@@ -76,7 +131,7 @@ function describe(n: Neovim): string {
 /** nvim-mcp, spoken to directly: one bridge process per pairing. */
 class Bridge {
 	private child: ChildProcess;
-	private pending = new Map<number, (message: any) => void>();
+	private pending = new Map<number, (message: JsonRpcMessage) => void>();
 	private nextId = 1;
 	private buffer = "";
 
@@ -90,9 +145,11 @@ class Bridge {
 				const line = this.buffer.slice(0, newline);
 				this.buffer = this.buffer.slice(newline + 1);
 				try {
-					const message = JSON.parse(line);
-					this.pending.get(message.id)?.(message);
-					this.pending.delete(message.id);
+					const message = parseJsonRpc(line);
+					if (message?.id !== undefined) {
+						this.pending.get(message.id)?.(message);
+						this.pending.delete(message.id);
+					}
 				} catch {
 					// not JSON-RPC
 				}
@@ -106,7 +163,7 @@ class Bridge {
 		});
 	}
 
-	private request(method: string, params: unknown): Promise<any> {
+	private request(method: string, params: unknown): Promise<JsonRpcMessage> {
 		const id = this.nextId++;
 		return new Promise((settle) => {
 			this.pending.set(id, settle);
@@ -182,6 +239,7 @@ export default function (pi: ExtensionAPI) {
 	/** Take requests from the paired Neovim until unpaired. */
 	const listen = async (mine: Link) => {
 		while (link === mine) {
+			// semguard: -typescript/no-await-in-loop -- sequential request loop: wait for one request at a time
 			const result = await mine.bridge.call("wait_for_request", { timeout_seconds: 3600 });
 			if (link !== mine) return;
 			const id = result.text.match(/context_id:? (\w+)/)?.[1];
@@ -196,9 +254,11 @@ export default function (pi: ExtensionAPI) {
 			});
 			if (busy) pi.sendUserMessage(result.text, { deliverAs: "followUp" });
 			else pi.sendUserMessage(result.text);
+			// semguard: -typescript/no-await-in-loop -- wait for the active turn to settle before finishing the request
 			await done;
 			turnDone = null;
 			if (link !== mine) return;
+			// semguard: -typescript/no-await-in-loop -- finish the settled request before polling for the next one
 			await mine.bridge.call("finish", { context_id: id, reply });
 		}
 	};
@@ -238,17 +298,8 @@ export default function (pi: ExtensionAPI) {
 		busy = true;
 	});
 	pi.on("agent_end", (event) => {
-		const messages = (event as { messages?: any[] }).messages ?? [];
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const m = messages[i];
-			if (m?.role !== "assistant") continue;
-			const text = (Array.isArray(m.content) ? m.content : [])
-				.filter((block: any) => block?.type === "text")
-				.map((block: any) => block.text)
-				.join("");
-			reply = text;
-			break;
-		}
+		const text = extractLastAssistantReply(event);
+		if (text !== null) reply = text;
 	});
 	pi.on("agent_settled", () => {
 		busy = false;

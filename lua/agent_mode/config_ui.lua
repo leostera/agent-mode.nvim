@@ -152,6 +152,67 @@ local function pick_model(done)
   end)
 end
 
+local function agent_specific_entries(config, levels)
+  if config.agent == "axo" then
+    return {
+      {
+        label = "Axo Session",
+        value = config.axo.session,
+        change = function(done)
+          input({ prompt = "Axo Session id (self: this one): ", default = config.axo.session }, function(text)
+            if text and text ~= "" then
+              agent_mode().configure({ axo = { session = text } })
+            end
+            done()
+          end)
+        end,
+      },
+    }
+  end
+  local list = { { label = "Model", value = config.model or "default", change = pick_model } }
+  if levels then
+    list[#list + 1] = {
+      label = "Thinking",
+      value = config.thinking or "default",
+      change = function(done)
+        select(vim.list_extend({ "default" }, levels), { prompt = "Thinking" }, function(choice)
+          if choice then
+            set({ thinking = choice == "default" and vim.NIL or choice })
+          end
+          done()
+        end)
+      end,
+    }
+  end
+  local lua_choices = { { "ask first", "confirm" }, { "allow", "allow" }, { "off", false } }
+  list[#list + 1] = {
+    label = "Run Lua",
+    value = config.luamode == "allow" and "allow" or config.luamode == "confirm" and "ask first" or "off",
+    change = function(done)
+      select(lua_choices, {
+        prompt = "Let the agent run Lua in Neovim",
+        format_item = function(item)
+          return item[1]
+        end,
+      }, function(choice)
+        if choice then
+          set({ luamode = choice[2] })
+        end
+        done()
+      end)
+    end,
+  }
+  list[#list + 1] = {
+    label = "Session",
+    value = config.session.enabled and "one per Neovim" or "none (requests run at once)",
+    change = function(done)
+      set({ session = { enabled = not config.session.enabled } })
+      done()
+    end,
+  }
+  return list
+end
+
 --- The menu's entries: a label, the value now, and how to change it. Each
 --- change calls `done()` when it is over, to come back to the menu.
 local function entries()
@@ -172,62 +233,7 @@ local function entries()
       end,
     },
   }
-  if config.agent == "axo" then
-    list[#list + 1] = {
-      label = "Axo Session",
-      value = config.axo.session,
-      change = function(done)
-        input({ prompt = "Axo Session id (self: this one): ", default = config.axo.session }, function(text)
-          if text and text ~= "" then
-            agent_mode().configure({ axo = { session = text } })
-          end
-          done()
-        end)
-      end,
-    }
-  else
-    list[#list + 1] = { label = "Model", value = config.model or "default", change = pick_model }
-    if levels then
-      list[#list + 1] = {
-        label = "Thinking",
-        value = config.thinking or "default",
-        change = function(done)
-          select(vim.list_extend({ "default" }, levels), { prompt = "Thinking" }, function(choice)
-            if choice then
-              set({ thinking = choice == "default" and vim.NIL or choice })
-            end
-            done()
-          end)
-        end,
-      }
-    end
-    local lua_choices = { { "ask first", "confirm" }, { "allow", "allow" }, { "off", false } }
-    list[#list + 1] = {
-      label = "Run Lua",
-      value = config.luamode == "allow" and "allow" or config.luamode == "confirm" and "ask first" or "off",
-      change = function(done)
-        select(lua_choices, {
-          prompt = "Let the agent run Lua in Neovim",
-          format_item = function(item)
-            return item[1]
-          end,
-        }, function(choice)
-          if choice then
-            set({ luamode = choice[2] })
-          end
-          done()
-        end)
-      end,
-    }
-    list[#list + 1] = {
-      label = "Session",
-      value = config.session.enabled and "one per Neovim" or "none (requests run at once)",
-      change = function(done)
-        set({ session = { enabled = not config.session.enabled } })
-        done()
-      end,
-    }
-  end
+  vim.list_extend(list, agent_specific_entries(config, levels))
   list[#list + 1] = {
     label = "Prompt",
     value = config.input == "cmdline" and "command line" or "below the cursor",

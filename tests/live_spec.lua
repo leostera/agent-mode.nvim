@@ -4,7 +4,9 @@
 -- "axo" delegates to the Axo Session AGENT_MODE_AXO_SESSION, whose agent must
 -- be able to edit files in AGENT_MODE_AXO_DIR (default: a temp dir).
 
-local H = dofile(vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h") .. "/harness.lua")
+-- semguard: -lua/no-debug-lib -- resolve test directory for harness module
+package.path = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h") .. "/?.lua;" .. package.path
+local H = require("harness")
 local agent_mode = require("agent_mode")
 
 local live = vim.split(vim.env.AGENT_MODE_LIVE or "", ",", { trimempty = true })

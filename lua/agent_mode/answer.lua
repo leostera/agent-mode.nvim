@@ -71,13 +71,82 @@ function M.wrap(text, width)
     end
   end
   while #out > 0 and out[#out] == "" do
-    out[#out] = nil
+    table.remove(out)
   end
   return out
 end
 
 -- Captures that carry no colour of their own.
 local SKIPPED_CAPTURES = { spell = true, nospell = true, conceal = true, none = true }
+
+local function mark_concealed(hidden, node, line_count)
+  local start_row, start_col, end_row, end_col = node:range()
+  if start_row == end_row and start_row < line_count then
+    for col = start_col + 1, end_col do
+      hidden[start_row + 1][col] = true
+    end
+  end
+end
+
+local function mark_capture_group(groups, fences, lines, lang, name, node)
+  local group = "@" .. name .. "." .. lang
+  local injected = lang ~= "markdown" and lang ~= "markdown_inline"
+  local start_row, start_col, end_row, end_col = node:range()
+  for row = start_row, math.min(end_row, #lines - 1) do
+    -- An injected language's range can spill onto the closing fence.
+    if not (injected and fences[row + 1]) then
+      local line = lines[row + 1]
+      local first = row == start_row and start_col or 0
+      local last = row == end_row and end_col or #line
+      for col = first + 1, math.min(last, #line) do
+        groups[row + 1][col] = group
+      end
+    end
+  end
+end
+
+local function collect_tree_highlights(tree, language_tree, text, lines, groups, hidden, fences, conceal)
+  local lang = language_tree:lang()
+  local query = vim.treesitter.query.get(lang, "highlights")
+  if not query then
+    return
+  end
+  for id, node, metadata in query:iter_captures(tree:root(), text, 0, -1) do
+    local name = query.captures[id]
+    local replacement = metadata and (metadata.conceal or (metadata[id] and metadata[id].conceal))
+    if conceal and name == "conceal" and (replacement == nil or replacement == "") then
+      mark_concealed(hidden, node, #lines)
+    elseif not SKIPPED_CAPTURES[name] and not name:match("^_") then
+      mark_capture_group(groups, fences, lines, lang, name, node)
+    end
+  end
+end
+
+local function build_line_chunks(line, row_groups, row_hidden, base_group)
+  local chunks = {}
+  local start, current = 1, row_groups[1]
+  local function flush(last)
+    local piece = {}
+    for col = start, last do
+      if not row_hidden[col] then
+        piece[#piece + 1] = line:sub(col, col)
+      end
+    end
+    local hl = current and { base_group, current } or base_group
+    chunks[#chunks + 1] = { table.concat(piece), hl }
+  end
+  for col = 2, #line + 1 do
+    local group = row_groups[col]
+    if col > #line or group ~= current then
+      flush(col - 1)
+      start, current = col, group
+    end
+  end
+  if #chunks == 0 then
+    chunks[1] = { "", base_group }
+  end
+  return chunks
+end
 
 --- Highlight `lines` as Markdown with tree-sitter, including injected
 --- languages in fenced code blocks when their parsers are installed.
@@ -90,9 +159,7 @@ function M.highlight(lines, base_group, opts)
   local text = table.concat(lines, "\n")
   -- groups[row][byte] = highlight group; later captures and injected
   -- languages win, as in a buffer.
-  local groups = {}
-  local hidden = {}
-  local fences = {}
+  local groups, hidden, fences = {}, {}, {}
   for row = 1, #lines do
     groups[row] = {}
     hidden[row] = {}
@@ -104,69 +171,14 @@ function M.highlight(lines, base_group, opts)
     pcall(function()
       parser:parse(true)
       parser:for_each_tree(function(tree, language_tree)
-        local lang = language_tree:lang()
-        local query = vim.treesitter.query.get(lang, "highlights")
-        if not query then
-          return
-        end
-        for id, node, metadata in query:iter_captures(tree:root(), text, 0, -1) do
-          local name = query.captures[id]
-          local replacement = metadata and (metadata.conceal or (metadata[id] and metadata[id].conceal))
-          if conceal and name == "conceal" and (replacement == nil or replacement == "") then
-            local start_row, start_col, end_row, end_col = node:range()
-            if start_row == end_row and start_row < #lines then
-              for col = start_col + 1, end_col do
-                hidden[start_row + 1][col] = true
-              end
-            end
-          elseif not SKIPPED_CAPTURES[name] and not name:match("^_") then
-            local group = "@" .. name .. "." .. lang
-            local injected = lang ~= "markdown" and lang ~= "markdown_inline"
-            local start_row, start_col, end_row, end_col = node:range()
-            for row = start_row, math.min(end_row, #lines - 1) do
-              -- An injected language's range can spill onto the closing fence.
-              if injected and fences[row + 1] then
-                goto next_row
-              end
-              local line = lines[row + 1]
-              local first = row == start_row and start_col or 0
-              local last = row == end_row and end_col or #line
-              for col = first + 1, math.min(last, #line) do
-                groups[row + 1][col] = group
-              end
-              ::next_row::
-            end
-          end
-        end
+        collect_tree_highlights(tree, language_tree, text, lines, groups, hidden, fences, conceal)
       end)
     end)
   end
 
   local result = {}
   for row, line in ipairs(lines) do
-    local chunks = {}
-    local start, current = 1, groups[row][1]
-    local function flush(last)
-      local piece = {}
-      for col = start, last do
-        if not hidden[row][col] then
-          piece[#piece + 1] = line:sub(col, col)
-        end
-      end
-      local hl = current and { base_group, current } or base_group
-      chunks[#chunks + 1] = { table.concat(piece), hl }
-    end
-    for col = 2, #line + 1 do
-      local group = groups[row][col]
-      if col > #line or group ~= current then
-        flush(col - 1)
-        start, current = col, group
-      end
-    end
-    if #chunks == 0 then
-      chunks[1] = { "", base_group }
-    end
-    result[row] = chunks
+    result[row] = build_line_chunks(line, groups[row], hidden[row], base_group)
   end
   return result
 end

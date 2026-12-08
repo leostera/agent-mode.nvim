@@ -1,3 +1,4 @@
+// semguard-file: -typescript/no-hardcoded-urls -- static landing page comparison links
 /** The page: what agent-mode is, the demo, onboarding an agent, and how it compares. */
 import { esc } from './html.ts';
 import { onboardPrompt, REPO } from './onboarding.ts';

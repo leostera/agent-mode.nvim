@@ -1,3 +1,4 @@
+// semguard-file: -typescript/no-hardcoded-urls -- canonical site and repository URLs in llms.txt
 /** What an agent reads to set agent-mode up in someone's Neovim. */
 export const SITE = 'https://agent-mode.leostera.dev';
 export const REPO = 'https://github.com/leostera/agent-mode.nvim';

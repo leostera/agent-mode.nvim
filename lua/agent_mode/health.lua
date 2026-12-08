@@ -41,22 +41,22 @@ function M.check()
   if type(agent) == "function" then
     health.ok("a custom agent function")
   elseif agent == "axo" then
-    local cmd = config.axo.cmd
-    if vim.fn.executable(cmd) == 1 then
-      health.ok("axo CLI: " .. vim.fn.exepath(cmd))
+    local axo_cmd = config.axo.cmd
+    if vim.fn.executable(axo_cmd) == 1 then
+      health.ok("axo CLI: " .. vim.fn.exepath(axo_cmd))
     else
-      health.error("the axo CLI (" .. cmd .. ") is not on PATH")
+      health.error("the axo CLI (" .. axo_cmd .. ") is not on PATH")
     end
     if config.axo.session == "self" and not vim.env.AXO_SESSION_ID then
       health.warn('axo.session is "self", but Neovim is not running in an Axo Session')
     end
   else
-    local cmd = config.cmd or agent
-    if vim.fn.executable(cmd) == 1 then
-      health.ok(string.format("%s: %s", agent, vim.fn.exepath(cmd)))
+    local agent_cmd = config.cmd or agent
+    if vim.fn.executable(agent_cmd) == 1 then
+      health.ok(string.format("%s: %s", agent, vim.fn.exepath(agent_cmd)))
     else
       health.error(
-        string.format("%s is not on Neovim's PATH", cmd),
+        string.format("%s is not on Neovim's PATH", agent_cmd),
         { "Install it, or point at it with cmd = vim.fn.expand('~/path/to/" .. agent .. "')" }
       )
     end

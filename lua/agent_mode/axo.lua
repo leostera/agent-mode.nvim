@@ -126,6 +126,35 @@ function M.reply_watcher(nonce)
   end
 end
 
+local function poll_transcript(transcript, offset, watch, opts, is_stopped, done)
+  local timer = assert(vim.uv.new_timer())
+  timer:start(POLL_MS, POLL_MS, vim.schedule_wrap(function()
+    if is_stopped() then
+      return
+    end
+    local text
+    text, offset = read_from(transcript, offset)
+    if text == "" then
+      return
+    end
+    for _, event in ipairs(watch(text)) do
+      if event.kind == "progress" and event.text and opts.on_progress then
+        vim.schedule(function()
+          opts.on_progress(event.text)
+        end)
+      elseif event.kind == "reply" then
+        if event.stop_reason == "stop" or event.stop_reason == "length" then
+          return done(nil, { text = event.text, tools = event.tools })
+        end
+        return done(
+          string.format("the session's agent stopped (%s): %s", event.stop_reason, event.text:sub(1, 200))
+        )
+      end
+    end
+  end))
+  return timer
+end
+
 --- Send `prompt` (which must contain `nonce`) to Axo Session `session` and
 --- call `on_done(err, reply)` when its agent finishes the turn, where reply
 --- is { text = string, tools = string[] }. `opts.on_progress(status)` hears
@@ -135,21 +164,6 @@ function M.run(opts, on_done)
   local stopped = false
   local timer = nil
 
-  local function done(err, text)
-    if stopped then
-      return
-    end
-    stopped = true
-    if timer then
-      timer:stop()
-      timer:close()
-      timer = nil
-    end
-    vim.schedule(function()
-      on_done(err, text)
-    end)
-  end
-
   local function stop()
     stopped = true
     if timer then
@@ -157,6 +171,16 @@ function M.run(opts, on_done)
       timer:close()
       timer = nil
     end
+  end
+
+  local function done(err, text)
+    if stopped then
+      return
+    end
+    stop()
+    vim.schedule(function()
+      on_done(err, text)
+    end)
   end
 
   local function fail(what, result)
@@ -195,31 +219,9 @@ function M.run(opts, on_done)
             opts.on_progress("waiting for the session's agent…")
           end)
         end
-        timer = assert(vim.uv.new_timer())
-        timer:start(POLL_MS, POLL_MS, vim.schedule_wrap(function()
-          if stopped then
-            return
-          end
-          local text
-          text, offset = read_from(transcript, offset)
-          if text == "" then
-            return
-          end
-          for _, event in ipairs(watch(text)) do
-            if event.kind == "progress" and event.text and opts.on_progress then
-              vim.schedule(function()
-                opts.on_progress(event.text)
-              end)
-            elseif event.kind == "reply" then
-              if event.stop_reason == "stop" or event.stop_reason == "length" then
-                return done(nil, { text = event.text, tools = event.tools })
-              end
-              return done(
-                string.format("the session's agent stopped (%s): %s", event.stop_reason, event.text:sub(1, 200))
-              )
-            end
-          end
-        end))
+        timer = poll_transcript(transcript, offset, watch, opts, function()
+          return stopped
+        end, done)
       end
     )
   end)

@@ -3,7 +3,9 @@
 -- when installed, a real Lua language server.
 --   nvim --headless -l tests/integration_spec.lua
 
-local H = dofile(vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h") .. "/harness.lua")
+-- semguard: -lua/no-debug-lib -- resolve test directory for harness module
+package.path = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h") .. "/?.lua;" .. package.path
+local H = require("harness")
 local agent_mode = require("agent_mode")
 
 local stdin_file = vim.fn.tempname()
@@ -839,6 +841,185 @@ H.test("unpairing while a paired agent has a queued or active request finishes i
   H.eq(nil, agent_mode.paired())
   H.truthy(err1 and err2, "both ended with an error instead of hanging")
   bridge:kill(15)
+end)
+
+--- Build a Spock trace recorder for specs/request_lifecycle.spock (paired_lifecycle).
+local function lifecycle_recorder()
+  local req_atoms, agent_atoms = { "r1", "r2" }, { "a1", "a2" }
+  local req_map, agent_map = {}, {}
+  local req_count, agent_count = 0, 0
+  local function map_req(id)
+    if not id then
+      return nil
+    end
+    if not req_map[id] then
+      req_count = req_count + 1
+      req_map[id] = req_atoms[req_count]
+    end
+    return req_map[id]
+  end
+  local function map_agent(ch)
+    if not ch then
+      return nil
+    end
+    if not agent_map[ch] then
+      agent_count = agent_count + 1
+      agent_map[ch] = agent_atoms[agent_count]
+    end
+    return agent_map[ch]
+  end
+  local function opt(v)
+    return v and { Some = v } or "None"
+  end
+  local events = {
+    {
+      state = {
+        session_active = "None",
+        paired = "None",
+        waiters = {},
+        attached_request = "None",
+        attached_agent = "None",
+      },
+    },
+  }
+  local function on_step(action, raw_args, s)
+    local args = {}
+    if action == "ask" or action == "start_next_in_session" or action == "finish_session" or action == "cancel" then
+      args = { map_req(raw_args[1]) }
+    elseif action == "pair" or action == "wait_for_request" or action == "disconnect_paired" then
+      args = { map_agent(raw_args[1]) }
+    elseif action == "deliver" or action == "finish_paired" then
+      args = { map_agent(raw_args[1]), map_req(raw_args[2]) }
+    end
+    local ws = {}
+    for _, ch in ipairs(s.waiters) do
+      ws[#ws + 1] = map_agent(ch)
+    end
+    events[#events + 1] = {
+      action = action,
+      args = args,
+      state = {
+        session_active = opt(map_req(s.session_active)),
+        paired = opt(map_agent(s.paired)),
+        waiters = ws,
+        attached_request = opt(map_req(s.attached_request)),
+        attached_agent = opt(map_agent(s.attached_agent)),
+      },
+    }
+  end
+  return events, on_step
+end
+
+H.test("spock trace: paired request lifecycle conforms to specs/request_lifecycle.spock", function()
+  if not H.spock_bin() then
+    return
+  end
+  H.buffer({ "local a = 1" }, "lua")
+  agent_mode.setup({
+    keymap = false,
+    agent = function()
+      error("no agent should start while one is paired")
+    end,
+  })
+  local events, on_step = lifecycle_recorder()
+  agent_mode._set_trace(on_step)
+
+  local replies = {}
+  local bridge = vim.system({ agent_mode.mcp_server, "--server", vim.v.servername }, {
+    stdin = true,
+    stdout = function(_, data)
+      for line in (data or ""):gmatch("[^\n]+") do
+        local ok, message = pcall(vim.json.decode, line)
+        if ok and message.id then
+          replies[message.id] = ((message.result or {}).content or {})[1]
+        end
+      end
+    end,
+  })
+  local function send(id, method, params)
+    bridge:write(vim.json.encode({ jsonrpc = "2.0", id = id, method = method, params = params }) .. "\n")
+  end
+
+  send(1, "initialize", {})
+  send(2, "tools/call", { name = "pair", arguments = { agent = "pi (trace)" } })
+  H.truthy(vim.wait(10000, function() return agent_mode.paired() ~= nil end, 20), "paired")
+  send(3, "tools/call", { name = "wait_for_request", arguments = { timeout_seconds = 30 } })
+  H.truthy(vim.wait(5000, function() return #events >= 3 end, 20), "wait_for_request recorded")
+
+  local done1 = false
+  agent_mode.run("first", { position = { row = 1, col = 0 }, on_done = function() done1 = true end })
+  H.truthy(vim.wait(10000, function() return replies[3] ~= nil end, 20), "first delivered")
+  local id1 = replies[3].text:match("context_id:? (%x+)")
+  send(4, "tools/call", { name = "finish", arguments = { context_id = id1, reply = "ok" } })
+  H.truthy(vim.wait(10000, function() return done1 end, 20), "first finished")
+
+  send(5, "tools/call", { name = "wait_for_request", arguments = { timeout_seconds = 30 } })
+  H.truthy(vim.wait(5000, function() return #events >= 7 end, 20), "second wait recorded")
+  local done2 = false
+  agent_mode.run("second", { position = { row = 1, col = 0 }, on_done = function() done2 = true end })
+  H.truthy(vim.wait(10000, function() return replies[5] ~= nil end, 20), "second delivered")
+
+  local unpair_done = false
+  vim.system({ agent_mode.mcp_server, "--server", vim.v.servername }, {
+    stdin = vim.json.encode({ jsonrpc = "2.0", id = 1, method = "initialize", params = {} })
+      .. "\n"
+      .. vim.json.encode({ jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "unpair", arguments = {} } })
+      .. "\n",
+  }, function()
+    unpair_done = true
+  end)
+  H.truthy(vim.wait(10000, function() return unpair_done and done2 end, 20), "unpair settled second")
+
+  agent_mode._set_trace(nil)
+  bridge:kill(15)
+  agent_mode.dismiss(true)
+
+  H.check_spock_trace("specs/request_lifecycle.spock", "paired_lifecycle", events, {
+    "--require-actions",
+    "pair,wait_for_request,ask,deliver,finish_paired,unpair",
+    "--max-stutters",
+    "0",
+  })
+end)
+
+H.test("spock trace: serialized session lifecycle conforms to specs/request_lifecycle.spock", function()
+  if not H.spock_bin() then
+    return
+  end
+  local buf = H.buffer({ "local a = 1", "local b = 2" }, "lua")
+  agent_mode.setup({
+    keymap = false,
+    session = { enabled = true },
+    agent = function(request)
+      local command = fake_command(request, { actions = { { type = "message", text = "ok" } } }, 0.2)
+      command.session_id = request.session.id or "sess-trace"
+      return command
+    end,
+  })
+  local events, on_step = lifecycle_recorder()
+  agent_mode._set_trace(on_step)
+
+  local done = 0
+  for row = 1, 2 do
+    agent_mode.run("q" .. row, {
+      bufnr = buf,
+      position = { row = row, col = 0 },
+      on_done = function()
+        done = done + 1
+      end,
+    })
+  end
+  H.truthy(vim.wait(10000, function() return done == 2 end, 20), "both session requests finished")
+  agent_mode._set_trace(nil)
+  agent_mode.new_session()
+  agent_mode.dismiss(true)
+
+  H.check_spock_trace("specs/request_lifecycle.spock", "paired_lifecycle", events, {
+    "--require-actions",
+    "ask,start_next_in_session,finish_session",
+    "--max-stutters",
+    "0",
+  })
 end)
 
 H.run()

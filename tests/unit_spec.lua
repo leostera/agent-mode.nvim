@@ -2,7 +2,9 @@
 -- rendering, and agent command building.
 --   nvim --headless -l tests/unit_spec.lua
 
-local H = dofile(vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h") .. "/harness.lua")
+-- semguard: -lua/no-debug-lib -- resolve test directory for harness module
+package.path = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h") .. "/?.lua;" .. package.path
+local H = require("harness")
 local protocol = require("agent_mode.protocol")
 local edits = require("agent_mode.edits")
 local context = require("agent_mode.context")
@@ -487,7 +489,7 @@ H.test("axo's watcher ignores other turns and reports progress, then the reply",
   H.eq({ { kind = "reply", text = "Done.", stop_reason = "stop", tools = { "edit" } } }, watch(final:sub(21)))
 end)
 
--- run_lua --------------------------------------------------------------------
+-- Executing agent Lua chunks
 
 local run_lua = require("agent_mode.run_lua")
 

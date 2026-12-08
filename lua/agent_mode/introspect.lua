@@ -56,9 +56,11 @@ local function module_shape(name)
   for _, key in ipairs(sorted_keys(mod)) do
     local value = mod[key]
     if type(value) == "function" then
+      -- semguard: -lua/no-debug-lib -- inspect exported function arity and parameter names
       local info = debug.getinfo(value, "u")
       local params = {}
       for i = 1, info.nparams or 0 do
+        -- semguard: -lua/no-debug-lib -- inspect exported function parameter names
         params[i] = debug.getlocal(value, i) or ("arg" .. i)
       end
       if info.isvararg then

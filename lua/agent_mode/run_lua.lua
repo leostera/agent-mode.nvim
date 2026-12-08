@@ -9,6 +9,40 @@ local introspect = require("agent_mode.introspect")
 
 local M = {}
 
+local function open_scratch(lines, opts)
+  opts = opts or {}
+  if type(lines) == "string" then
+    lines = vim.split(lines, "\n", { plain = true })
+  end
+  local open = opts.open or "tab"
+  vim.cmd(open == "tab" and "tabnew" or open == "vsplit" and "vnew" or "new")
+  local bufnr = vim.api.nvim_get_current_buf()
+  vim.bo[bufnr].buftype = "nofile"
+  vim.bo[bufnr].bufhidden = "wipe"
+  vim.bo[bufnr].swapfile = false
+  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+  vim.bo[bufnr].modifiable = false
+  if opts.filetype then
+    vim.bo[bufnr].filetype = opts.filetype
+  end
+  if opts.name then
+    pcall(vim.api.nvim_buf_set_name, bufnr, opts.name)
+  end
+  vim.keymap.set("n", "q", "<cmd>close<cr>", { buffer = bufnr, nowait = true })
+  return bufnr
+end
+
+local function read_lines(source)
+  if type(source) == "number" then
+    return vim.api.nvim_buf_get_lines(source, 0, -1, false)
+  end
+  local bufnr = vim.fn.bufnr(source)
+  if bufnr ~= -1 and vim.api.nvim_buf_is_loaded(bufnr) then
+    return vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  end
+  return vim.fn.readfile(vim.fn.expand(source))
+end
+
 --- The `am` helpers the agent's code gets, so it writes less boilerplate.
 local function helpers(ctx, guard)
   local am = {}
@@ -56,40 +90,8 @@ local function helpers(ctx, guard)
     end)
   end
 
-  function am.lines(source)
-    if type(source) == "number" then
-      return vim.api.nvim_buf_get_lines(source, 0, -1, false)
-    end
-    local bufnr = vim.fn.bufnr(source)
-    if bufnr ~= -1 and vim.api.nvim_buf_is_loaded(bufnr) then
-      return vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-    end
-    return vim.fn.readfile(vim.fn.expand(source))
-  end
-
-  function am.scratch(lines, opts)
-    opts = opts or {}
-    if type(lines) == "string" then
-      lines = vim.split(lines, "\n", { plain = true })
-    end
-    local open = opts.open or "tab"
-    vim.cmd(open == "tab" and "tabnew" or open == "vsplit" and "vnew" or "new")
-    local bufnr = vim.api.nvim_get_current_buf()
-    vim.bo[bufnr].buftype = "nofile"
-    vim.bo[bufnr].bufhidden = "wipe"
-    vim.bo[bufnr].swapfile = false
-    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
-    vim.bo[bufnr].modifiable = false
-    if opts.filetype then
-      vim.bo[bufnr].filetype = opts.filetype
-    end
-    if opts.name then
-      pcall(vim.api.nvim_buf_set_name, bufnr, opts.name)
-    end
-    vim.keymap.set("n", "q", "<cmd>close<cr>", { buffer = bufnr, nowait = true })
-    return bufnr
-  end
-
+  am.lines = read_lines
+  am.scratch = open_scratch
   return am
 end
 
@@ -125,6 +127,70 @@ local function report(printed, outcome)
     parts[#parts + 1] = "returned nothing"
   end
   return truncate(table.concat(parts, "\n"))
+end
+
+local function build_safe_vim(guard)
+  -- Run callbacks that come in fast event contexts (vim.system's) on the
+  -- main loop, where vim.fn and the API work.
+  local function scheduled(fn)
+    local guarded = guard(fn)
+    return function(...)
+      local args = vim.F.pack_len(...)
+      vim.schedule(function()
+        guarded(vim.F.unpack_len(args))
+      end)
+    end
+  end
+  return setmetatable({
+    system = function(cmd, opts, on_exit)
+      if type(opts) == "function" then
+        opts, on_exit = nil, opts
+      end
+      opts = opts and vim.tbl_extend("force", {}, opts) or nil
+      for _, stream in ipairs({ "stdout", "stderr" }) do
+        if opts and type(opts[stream]) == "function" then
+          opts[stream] = scheduled(opts[stream])
+        end
+      end
+      return vim.system(cmd, opts, on_exit and scheduled(on_exit))
+    end,
+    schedule = function(fn)
+      return vim.schedule(guard(fn))
+    end,
+    schedule_wrap = function(fn)
+      return vim.schedule_wrap(guard(fn))
+    end,
+    defer_fn = function(fn, timeout)
+      return vim.defer_fn(guard(fn), timeout)
+    end,
+    lsp = setmetatable({
+      buf_request = function(bufnr, method, params, handler, ...)
+        return vim.lsp.buf_request(bufnr, method, params, handler and guard(handler), ...)
+      end,
+      buf_request_all = function(bufnr, method, params, handler)
+        return vim.lsp.buf_request_all(bufnr, method, params, guard(handler))
+      end,
+    }, { __index = vim.lsp }),
+  }, { __index = vim })
+end
+
+local function build_env(ctx, guard, printed)
+  local am = helpers(ctx, guard)
+  return setmetatable({
+    ctx = ctx,
+    am = am,
+    vim = build_safe_vim(guard),
+    describe = function(topic)
+      return introspect.describe(ctx, am, topic)
+    end,
+    print = function(...)
+      local args = { ... }
+      for i = 1, select("#", ...) do
+        args[i] = describe(args[i])
+      end
+      printed[#printed + 1] = table.concat(args, "\t")
+    end,
+  }, { __index = _G })
 end
 
 --- Run `code` with `ctx`, then call `on_done(report)` once, asynchronously.
@@ -165,6 +231,7 @@ function M.run(code, ctx, timeout_ms, on_done)
   -- getting a bare "Lua callback" error.
   local function guard(fn)
     return function(...)
+      -- semguard: -lua/no-debug-lib -- capture stack trace when an agent callback throws
       local ok, err = xpcall(fn, debug.traceback, ...)
       if ok then
         return err
@@ -176,71 +243,14 @@ function M.run(code, ctx, timeout_ms, on_done)
       end
     end
   end
-  -- And run callbacks that come in fast event contexts (vim.system's) on the
-  -- main loop, where vim.fn and the API work.
-  local function scheduled(fn)
-    local guarded = guard(fn)
-    return function(...)
-      local args = vim.F.pack_len(...)
-      vim.schedule(function()
-        guarded(vim.F.unpack_len(args))
-      end)
-    end
-  end
-  local safe_vim = setmetatable({
-    system = function(cmd, opts, on_exit)
-      if type(opts) == "function" then
-        opts, on_exit = nil, opts
-      end
-      opts = opts and vim.tbl_extend("force", {}, opts) or nil
-      for _, stream in ipairs({ "stdout", "stderr" }) do
-        if opts and type(opts[stream]) == "function" then
-          opts[stream] = scheduled(opts[stream])
-        end
-      end
-      return vim.system(cmd, opts, on_exit and scheduled(on_exit))
-    end,
-    schedule = function(fn)
-      return vim.schedule(guard(fn))
-    end,
-    schedule_wrap = function(fn)
-      return vim.schedule_wrap(guard(fn))
-    end,
-    defer_fn = function(fn, timeout)
-      return vim.defer_fn(guard(fn), timeout)
-    end,
-    lsp = setmetatable({
-      buf_request = function(bufnr, method, params, handler, ...)
-        return vim.lsp.buf_request(bufnr, method, params, handler and guard(handler), ...)
-      end,
-      buf_request_all = function(bufnr, method, params, handler)
-        return vim.lsp.buf_request_all(bufnr, method, params, guard(handler))
-      end,
-    }, { __index = vim.lsp }),
-  }, { __index = vim })
 
-  local am = helpers(ctx, guard)
-  local env = setmetatable({
-    ctx = ctx,
-    am = am,
-    vim = safe_vim,
-    describe = function(topic)
-      return introspect.describe(ctx, am, topic)
-    end,
-    print = function(...)
-      local args = { ... }
-      for i = 1, select("#", ...) do
-        args[i] = describe(args[i])
-      end
-      printed[#printed + 1] = table.concat(args, "\t")
-    end,
-  }, { __index = _G })
-
-  local chunk, compile_err = load(code, "=agent-lua", "t", env)
+  -- semguard: -lua/no-loadstring -- execute user-approved agent Lua chunk
+  local chunk, compile_err = load(code, "=agent-lua", "t", build_env(ctx, guard, printed))
   if not chunk then
     return finish({ error = compile_err })
   end
 
+  -- semguard: -lua/no-debug-lib -- capture stack trace when agent Lua throws
   local ok, value = xpcall(chunk, debug.traceback)
   if not ok then
     return finish({ error = tostring(value) })

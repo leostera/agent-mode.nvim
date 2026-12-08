@@ -1,4 +1,5 @@
 #!/bin/sh
+# semguard-file: -bash/no-sleep-in-tests -- simulates delayed, chunked async transcript writes from axo
 # Stands in for the axo CLI in tests.
 #   axo --json session show --sid S     prints a session whose transcript is
 #                                       $AGENT_MODE_FAKE_TRANSCRIPT

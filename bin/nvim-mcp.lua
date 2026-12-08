@@ -2,6 +2,7 @@
 -- Speaks MCP (JSON-RPC, one message per line) on stdin/stdout and carries
 -- out tool calls in the user's Neovim over its RPC socket.
 
+-- semguard: -lua/no-debug-lib -- resolve this script's own directory
 local plugin = vim.fs.dirname(vim.fs.dirname(vim.fs.normalize(debug.getinfo(1, "S").source:sub(2))))
 package.path = plugin .. "/lua/?.lua;" .. package.path
 local specs = require("agent_mode.tool_specs")
@@ -74,15 +75,15 @@ local channel = nil
 local channel_id = nil -- this bridge's channel, as Neovim numbers it
 local function connect()
   if channel then
-    local ok = pcall(vim.rpcrequest, channel, "nvim_get_api_info")
-    if ok then
+    local ping_ok = pcall(vim.rpcrequest, channel, "nvim_get_api_info")
+    if ping_ok then
       return channel
     end
     channel = nil
   end
   for _, address in ipairs(addresses()) do
-    local ok, chan = pcall(vim.fn.sockconnect, "pipe", address, { rpc = true })
-    if ok and chan and chan > 0 then
+    local conn_ok, chan = pcall(vim.fn.sockconnect, "pipe", address, { rpc = true })
+    if conn_ok and chan and chan > 0 then
       local alive = pcall(vim.rpcrequest, chan, "nvim_exec_lua", "return require('agent_mode') ~= nil", {})
       if alive then
         channel = chan
@@ -146,25 +147,28 @@ handlers["tools/call"] = function(params)
   return { content = { { type = "text", text = text } }, isError = is_error and true or false }
 end
 
+local function dispatch(line)
+  local ok, message = pcall(vim.json.decode, line)
+  if not ok or type(message) ~= "table" or not message.method or message.id == nil then
+    return
+  end
+  local handler = handlers[message.method]
+  if not handler then
+    send({ jsonrpc = "2.0", id = message.id, error = { code = -32601, message = "unknown method " .. message.method } })
+    return
+  end
+  local handled, result = pcall(handler, message.params)
+  if handled then
+    send({ jsonrpc = "2.0", id = message.id, result = result })
+  else
+    send({ jsonrpc = "2.0", id = message.id, error = { code = -32603, message = tostring(result) } })
+  end
+end
+
 while true do
   local line = io.stdin:read("*l")
   if not line then
     break
   end
-  local ok, message = pcall(vim.json.decode, line)
-  if ok and type(message) == "table" and message.method then
-    local handler = handlers[message.method]
-    if message.id ~= nil then
-      if handler then
-        local handled, result = pcall(handler, message.params)
-        if handled then
-          send({ jsonrpc = "2.0", id = message.id, result = result })
-        else
-          send({ jsonrpc = "2.0", id = message.id, error = { code = -32603, message = tostring(result) } })
-        end
-      else
-        send({ jsonrpc = "2.0", id = message.id, error = { code = -32601, message = "unknown method " .. message.method } })
-      end
-    end
-  end
+  dispatch(line)
 end
