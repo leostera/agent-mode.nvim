@@ -50,7 +50,7 @@ local M = {}
 ---@field keymap? string|false Deprecated: map <Plug>(AgentMode) instead
 ---@field input? "cursor"|"cmdline"
 ---@field answer_keymaps? agent_mode.AnswerKeymaps
----@field max_lines? integer
+---@field context_lines? integer
 ---@field code_action_timeout_ms? integer
 ---@field luamode? "confirm"|"allow"|false
 ---@field luamode_timeout_ms? integer
@@ -96,8 +96,10 @@ M.defaults = {
   -- key does what it always does), dismiss the answer nearest the cursor,
   -- and jump to the next or previous one. false skips a key.
   answer_keymaps = { enter = "<CR>", dismiss = "<Esc>", next = "]a", prev = "[a" },
-  -- Buffers longer than this are sent as a window around the cursor.
-  max_lines = 2000,
+  -- How much of the buffer goes with a request: the selection when there is
+  -- one, otherwise the cursor line and this many lines above and below. The
+  -- agent reads more (the file, or get_context) when it needs it.
+  context_lines = 2,
   -- How long to wait for language servers to list code actions.
   code_action_timeout_ms = 1000,
   -- Whether the agent may run Lua in Neovim to look things up (references,
@@ -180,7 +182,7 @@ function M.check(config)
     vim.validate("keymap", config.keymap, { "string", "boolean" }, true)
     vim.validate("input", config.input, one_of({ "cursor", "cmdline" }))
     vim.validate("answer_keymaps", config.answer_keymaps, "table")
-    vim.validate("max_lines", config.max_lines, "number")
+    vim.validate("context_lines", config.context_lines, "number")
     vim.validate("code_action_timeout_ms", config.code_action_timeout_ms, "number")
     vim.validate("luamode", config.luamode, one_of({ "confirm", "allow", false }))
     vim.validate("luamode_timeout_ms", config.luamode_timeout_ms, "number")

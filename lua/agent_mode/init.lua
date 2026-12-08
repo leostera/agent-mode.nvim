@@ -417,12 +417,14 @@ end
 
 --- The request or context as text for the agent: its id, then where the
 --- user is and what they asked.
-local function render(ctx)
+--- `range` picks the lines to show; by default the selection, or the
+--- cursor line and context_lines around it.
+local function render(ctx, range)
   local snapshot = ctx.snapshot
   local body = context.render(snapshot, ctx.instruction or "(none: the agent asked where the user is)", {
     can_rename = lsp.can_rename(snapshot.bufnr),
     code_actions = ctx.code_actions,
-  }, M.config.max_lines)
+  }, range or M.config.context_lines)
   local head = string.format("context_id: %s", ctx.id)
   if ctx.spinner then
     head = string.format("Request from Neovim. context_id: %s", ctx.id)
@@ -667,15 +669,23 @@ function tools.wait_for_request(args, done)
 end
 
 function tools.get_context(args, done)
+  local range = nil
+  if args.start_line or args.end_line then
+    local first, last = tonumber(args.start_line) or 1, tonumber(args.end_line) or math.huge
+    if last < first then
+      return done("end_line is before start_line", true)
+    end
+    range = { first = math.floor(first), last = last == math.huge and last or math.floor(last) }
+  end
   if args.context_id then
     local ctx, err = context_for(args)
     if not ctx then
       return done(err, true)
     end
-    return done(render(ctx))
+    return done(render(ctx, range))
   end
   take_context(function(ctx)
-    done(render(ctx))
+    done(render(ctx, range))
   end)
 end
 

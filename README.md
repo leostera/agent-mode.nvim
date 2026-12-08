@@ -276,7 +276,7 @@ vim.g.agent_mode = {
   args = {},               -- extra CLI arguments for the agent
   input = "cursor",        -- "cursor": prompt below the cursor; "cmdline": vim.ui.input
   answer_keymaps = { enter = "<CR>", dismiss = "<Esc>", next = "]a", prev = "[a" },
-  max_lines = 2000,        -- longer buffers are sent as a window around the cursor
+  context_lines = 2,       -- lines sent around the cursor (a selection is sent as is)
   code_action_timeout_ms = 1000,
   luamode = "confirm",     -- let the agent run Lua: "confirm", "allow", or false
   luamode_timeout_ms = 10000, -- how long its asynchronous Lua may take

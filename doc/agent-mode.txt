@@ -119,7 +119,7 @@ reported by |:checkhealth|. Defaults:
                                -- "cmdline": |vim.ui.input|
       answer_keymaps = { enter = "<CR>", dismiss = "<Esc>",
                          next = "]a", prev = "[a" },
-      max_lines = 2000,        -- longer buffers are sent as a window
+      context_lines = 2,       -- lines around the cursor; a selection as is
       code_action_timeout_ms = 1000,
       luamode = "confirm",     -- the agent's Lua: "confirm", "allow", false
       luamode_timeout_ms = 10000, -- for Lua that waits (ctx.async)

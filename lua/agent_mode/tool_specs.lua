@@ -30,11 +30,15 @@ return {
   {
     name = "get_context",
     description = "Where the user is in Neovim: the file, cursor, selection and the lines around them, with line"
-      .. " numbers. Given a context_id, that context as it was when it was taken. Returns a context_id for the"
-      .. " other tools.",
+      .. " numbers. Given a context_id, that context as it was when it was taken; with start_line and end_line,"
+      .. " those lines of its buffer (unsaved changes included). Returns a context_id for the other tools.",
     inputSchema = {
       type = "object",
-      properties = { context_id = context_id },
+      properties = {
+        context_id = context_id,
+        start_line = { type = "integer", description = "First line to show (1-based)." },
+        end_line = { type = "integer", description = "Last line to show (inclusive)." },
+      },
     },
   },
   {

@@ -20,6 +20,7 @@ function M.capture(opts)
     selection = opts.selection,
     word = M.word_at(cursor_line, position.col),
     lines = lines,
+    modified = vim.bo[bufnr].modified,
     diagnostics = vim.diagnostic.get(bufnr, { lnum = position.row - 1 }),
   }
 end
@@ -41,20 +42,18 @@ function M.word_at(line, col)
 end
 
 --- The 1-based inclusive line range of the buffer to show the agent: the
---- whole buffer when it fits in `max_lines`, otherwise a window around the
---- cursor (and selection).
-function M.visible_range(snapshot, max_lines)
-  local total = #snapshot.lines
-  if total <= max_lines then
-    return 1, total
+--- selection when there is one, otherwise the cursor line with `around`
+--- lines above and below. The agent asks for more when it needs it.
+--- @param snapshot table from M.capture
+--- @param around integer
+--- @return integer first, integer last
+function M.visible_range(snapshot, around)
+  local total = math.max(1, #snapshot.lines)
+  if snapshot.selection then
+    return math.max(1, snapshot.selection.start_row), math.min(total, snapshot.selection.end_row)
   end
-  local focus_start = snapshot.selection and snapshot.selection.start_row or snapshot.position.row
-  local focus_end = snapshot.selection and snapshot.selection.end_row or snapshot.position.row
-  local margin = math.max(0, math.floor((max_lines - (focus_end - focus_start + 1)) / 2))
-  local first = math.max(1, focus_start - margin)
-  local last = math.min(total, first + max_lines - 1)
-  first = math.max(1, last - max_lines + 1)
-  return first, last
+  local row = snapshot.position.row
+  return math.max(1, row - around), math.min(total, row + around)
 end
 
 local function render_code_actions(code_actions)
@@ -130,9 +129,14 @@ end
 --- @param snapshot table from M.capture
 --- @param instruction string
 --- @param capabilities { can_rename: boolean, code_actions: table[] }
---- @param max_lines integer
-function M.render(snapshot, instruction, capabilities, max_lines)
-  local first, last = M.visible_range(snapshot, max_lines)
+--- @param range { first: integer, last: integer }|integer the lines to show, or how many around the cursor
+function M.render(snapshot, instruction, capabilities, range)
+  local first, last
+  if type(range) == "table" then
+    first, last = math.max(1, range.first), math.min(#snapshot.lines, range.last)
+  else
+    first, last = M.visible_range(snapshot, range)
+  end
   local cursor_line = snapshot.lines[snapshot.position.row] or ""
 
   local sections = {
@@ -169,10 +173,25 @@ function M.render(snapshot, instruction, capabilities, max_lines)
     local marker = row == snapshot.position.row and ">" or " "
     numbered[#numbered + 1] = string.format("%" .. width .. "d%s| %s", row, marker, snapshot.lines[row])
   end
-  local header = first == 1 and last == #snapshot.lines
-      and string.format("Buffer (%d lines, cursor line marked with >):", #snapshot.lines)
-    or string.format("Buffer lines %d-%d of %d (cursor line marked with >):", first, last, #snapshot.lines)
+  local what = snapshot.selection and type(range) ~= "table" and "the selection" or "lines"
+  local header = string.format(
+    "Buffer, %s %d-%d of %d (cursor line marked with >):",
+    what,
+    first,
+    last,
+    #snapshot.lines
+  )
+  if first == 1 and last == #snapshot.lines then
+    header = string.format("Buffer (all %d lines, cursor line marked with >):", #snapshot.lines)
+  end
   sections[#sections + 1] = header .. "\n" .. table.concat(numbered, "\n")
+  -- Only part of it is shown: say where the rest is, and whether the file on
+  -- disk has it.
+  if first > 1 or last < #snapshot.lines then
+    sections[#sections + 1] = snapshot.modified
+        and "The buffer has unsaved changes, so the file on disk differs: for other lines, call get_context with this context_id and start_line/end_line."
+      or "The buffer is saved: read the file for other lines, or call get_context with this context_id and start_line/end_line."
+  end
 
   return table.concat(sections, "\n\n")
 end

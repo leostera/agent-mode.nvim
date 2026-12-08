@@ -703,6 +703,27 @@ H.test("an attached agent takes requests through wait_for_request, instead of a 
   agent_mode.dismiss(true)
 end)
 
+H.test("the agent sees a few lines, asks for more, and can edit outside them", function()
+  local lines = {}
+  for i = 1, 50 do
+    lines[i] = "local v" .. i .. " = " .. i
+  end
+  local buf = H.buffer(lines, "lua")
+  agent_mode.setup({ keymap = false, agent = function(request)
+    local command = fake_command(request, { actions = {} })
+    command.env.AGENT_MODE_FAKE_CALLS = vim.json.encode({
+      { name = "get_context", arguments = { context_id = "@ID@", start_line = 44, end_line = 45 } },
+      { name = "edit", arguments = { context_id = "@ID@", edits = { { start_line = 45, end_line = 45, text = "local v45 = 'edited'" } } } },
+    })
+    return command
+  end })
+  H.eq(nil, H.run_agent("change v45", { position = { row = 10, col = 0 } }))
+  H.contains(sent_prompt(), "Buffer, lines 8-12 of 50")
+  H.truthy(not sent_prompt():find("local v20 =", 1, true), "the rest of the buffer is not sent")
+  H.contains(tool_results(), "45 | local v45 = 45")
+  H.eq("local v45 = 'edited'", H.lines(buf)[45])
+end)
+
 H.test("a paired agent (as pi-nvim pairs) takes requests until it goes away", function()
   local buf = H.buffer({ "local a = 1" }, "lua")
   agent_mode.setup({ keymap = false, agent = function()

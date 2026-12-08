@@ -78,18 +78,37 @@ H.test("word_at finds the identifier under the cursor", function()
   H.eq(nil, context.word_at("local user_name = 1", 5))
 end)
 
-H.test("visible_range windows long buffers around the cursor", function()
+H.test("a request shows the selection, or a few lines around the cursor", function()
   local lines = {}
   for i = 1, 100 do
     lines[i] = "line " .. i
   end
-  local function range(row, max)
-    return { context.visible_range({ lines = lines, position = { row = row, col = 0 } }, max) }
+  local function range(row, around, selection)
+    return { context.visible_range({ lines = lines, position = { row = row, col = 0 }, selection = selection }, around) }
   end
-  H.eq({ 1, 100 }, range(50, 200))
-  H.eq({ 46, 55 }, range(50, 10))
-  H.eq({ 1, 10 }, range(2, 10))
-  H.eq({ 91, 100 }, range(99, 10))
+  H.eq({ 48, 52 }, range(50, 2))
+  H.eq({ 1, 3 }, range(1, 2))
+  H.eq({ 98, 100 }, range(100, 2))
+  H.eq({ 10, 40 }, range(20, 2, { start_row = 10, end_row = 40 }), "the selection, as is")
+end)
+
+H.test("only those lines go, with where to find the rest", function()
+  local lines = {}
+  for i = 1, 50 do
+    lines[i] = "local v" .. i .. " = " .. i
+  end
+  local buf = H.buffer(lines, "lua")
+  local snapshot = context.capture({ bufnr = buf, position = { row = 20, col = 0 } })
+  local prompt = context.render(snapshot, "what is this?", { can_rename = false, code_actions = {} }, 2)
+  H.contains(prompt, "Buffer, lines 18-22 of 50")
+  H.contains(prompt, "20>| local v20 = 20")
+  H.truthy(not prompt:find("local v17 =", 1, true) and not prompt:find("local v23 =", 1, true), "no more than that")
+  H.contains(prompt, "start_line/end_line")
+  local selected = context.capture({ bufnr = buf, position = { row = 5, col = 0 }, selection = { start_row = 5, end_row = 7 } })
+  prompt = context.render(selected, "explain", { can_rename = false, code_actions = {} }, 2)
+  H.contains(prompt, "Buffer, the selection 5-7 of 50")
+  H.truthy(not prompt:find("local v4 =", 1, true) and not prompt:find("local v8 =", 1, true), "just the selection")
+  H.contains(context.render(snapshot, "x", { can_rename = false, code_actions = {} }, { first = 40, last = 41 }), "41 | local v41 = 41")
 end)
 
 H.test("the prompt carries the instruction, cursor, capabilities, and numbered buffer", function()
@@ -98,7 +117,7 @@ H.test("the prompt carries the instruction, cursor, capabilities, and numbered b
   local prompt = context.render(snapshot, "rename to presenter", {
     can_rename = false,
     code_actions = { { id = 1, title = "Extract variable", kind = "refactor.extract" } },
-  }, 2000)
+  }, 2)
   H.contains(prompt, "Instruction: rename to presenter")
   H.contains(prompt, "Filetype: lua")
   H.contains(prompt, "Cursor: line 2, column 7")
