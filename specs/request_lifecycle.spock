@@ -1,0 +1,459 @@
+// Request routing, pairing, queueing, cancellation, and disconnect in
+// lua/agent_mode/init.lua and pi/pi-nvim.ts.
+//
+// Models both serialized session requests (session.enabled = true) and
+// requests routed to a paired or listening agent (pi-nvim / wait_for_request).
+
+type Req;
+type Agent;
+
+type ReqState =
+    | Unasked
+    | QueuedSession
+    | InSession
+    | QueuedPaired
+    | WithPaired
+    | Done
+    | Cancelled
+
+const BUG_UNPAIR_KEEPS_WAITERS: Bool;
+const BUG_DELIVER_OVERWRITES: Bool;
+
+struct State {
+    req: Map<Req, ReqState>,
+    session_active: Option<Req>,
+    paired: Option<Agent>,
+    alive: Set<Agent>,
+    listeners: Set<Agent>,
+    waiters: Set<Agent>,
+    attached_request: Option<Req>,
+    attached_agent: Option<Agent>,
+}
+
+impl State {
+    fn is_live_waiter(self, a: Agent) -> Bool {
+        a in self.waiters && a in self.alive
+    }
+
+    fn has_attached_agent(self) -> Bool {
+        self.paired != None || (any a: Agent { a in self.listeners })
+    }
+
+    fn is_finished(rs: ReqState) -> Bool {
+        match rs {
+            Done => true,
+            Cancelled => true,
+            _ => false,
+        }
+    }
+
+    fn is_paired_work(rs: ReqState) -> Bool {
+        match rs {
+            QueuedPaired => true,
+            WithPaired => true,
+            _ => false,
+        }
+    }
+
+    action init() -> State {
+        State {
+            req: { r -> Unasked for r: Req },
+            session_active: None,
+            paired: None,
+            alive: { a for a: Agent },
+            listeners: {},
+            waiters: {},
+            attached_request: None,
+            attached_agent: None,
+        }
+    }
+
+    // Start a request: routes to the paired/listening agent when one exists,
+    // otherwise into the serialized session.
+    action ask(self, r: Req) -> State {
+        require self.req[r] == Unasked;
+        if self.has_attached_agent() {
+            Self { ..self, req: self.req.update(r, QueuedPaired) }
+        } else if self.session_active == None {
+            Self {
+                ..self,
+                req: self.req.update(r, InSession),
+                session_active: Some(r),
+            }
+        } else {
+            Self { ..self, req: self.req.update(r, QueuedSession) }
+        }
+    }
+
+    // Promote one queued session request when the session slot is free.
+    action start_next_in_session(self, r: Req) -> State {
+        require self.session_active == None;
+        require self.req[r] == QueuedSession;
+        Self {
+            ..self,
+            req: self.req.update(r, InSession),
+            session_active: Some(r),
+        }
+    }
+
+    // A serialized session request finishes normally.
+    action finish_session(self, r: Req) -> State {
+        require self.session_active == Some(r);
+        require self.req[r] == InSession;
+        Self {
+            ..self,
+            req: self.req.update(r, Done),
+            session_active: None,
+        }
+    }
+
+    // An alive agent pairs with Neovim via pi-nvim's pair tool.
+    // Replacing an existing pairing releases the previous agent's waiters and
+    // cancels any work that was in flight on the old agent.
+    action pair(self, a: Agent) -> State {
+        require a in self.alive;
+        require self.paired != Some(a);
+        let clear_old_work = self.paired != None && self.attached_agent == self.paired;
+        let req_after = if clear_old_work {
+            {
+                r -> if self.req[r] == WithPaired { Cancelled } else { self.req[r] }
+                for r: Req
+            }
+        } else {
+            self.req
+        };
+        let cleared_waiters = match self.paired {
+            Some(old) => self.waiters - {old},
+            None => self.waiters,
+        };
+        let cleared_listeners = match self.paired {
+            Some(old) => self.listeners - {old},
+            None => self.listeners,
+        };
+        Self {
+            ..self,
+            req: req_after,
+            paired: Some(a),
+            listeners: cleared_listeners,
+            waiters: cleared_waiters,
+            attached_request: if clear_old_work { None } else { self.attached_request },
+            attached_agent: if clear_old_work { None } else { self.attached_agent },
+        }
+    }
+
+    // An alive agent calls wait_for_request. Asking for the next request
+    // finishes any previous request this agent was still working on.
+    action wait_for_request(self, a: Agent) -> State {
+        require a in self.alive;
+        require !(a in self.waiters);
+        let finish_prev = self.attached_agent == Some(a);
+        let req_after = match self.attached_request {
+            Some(r) => if finish_prev { self.req.update(r, Done) } else { self.req },
+            None => self.req,
+        };
+        Self {
+            ..self,
+            req: req_after,
+            listeners: self.listeners | {a},
+            waiters: self.waiters | {a},
+            attached_request: if finish_prev { None } else { self.attached_request },
+            attached_agent: if finish_prev { None } else { self.attached_agent },
+        }
+    }
+
+    // Deliver one queued paired request to a live waiter.
+    action deliver(self, a: Agent, r: Req) -> State {
+        require self.is_live_waiter(a);
+        require self.req[r] == QueuedPaired;
+        require BUG_DELIVER_OVERWRITES || self.attached_request == None;
+        Self {
+            ..self,
+            req: self.req.update(r, WithPaired),
+            waiters: self.waiters - {a},
+            attached_request: Some(r),
+            attached_agent: Some(a),
+        }
+    }
+
+    // The agent finishes the paired request explicitly via finish.
+    action finish_paired(self, a: Agent, r: Req) -> State {
+        require a in self.alive;
+        require self.attached_request == Some(r);
+        require self.attached_agent == Some(a);
+        require self.req[r] == WithPaired;
+        Self {
+            ..self,
+            req: self.req.update(r, Done),
+            attached_request: None,
+            attached_agent: None,
+        }
+    }
+
+    // Explicit unpair (/nvim off or :AgentMode new).
+    // Releases the paired agent's waiter; if no other live listener remains,
+    // cancels queued and in-flight paired requests so nothing hangs.
+    action unpair(self) -> State {
+        require let Some(old) = self.paired;
+        let remaining_waiters = if BUG_UNPAIR_KEEPS_WAITERS {
+            self.waiters
+        } else {
+            self.waiters - {old}
+        };
+        let remaining_listeners = if BUG_UNPAIR_KEEPS_WAITERS {
+            self.listeners
+        } else {
+            self.listeners - {old}
+        };
+        let still_listening = any b: Agent { b in remaining_listeners };
+        let cancel_flight = !still_listening || self.attached_agent == Some(old);
+        let req_after = if still_listening {
+            if cancel_flight {
+                { r -> if self.req[r] == WithPaired { Cancelled } else { self.req[r] } for r: Req }
+            } else {
+                self.req
+            }
+        } else {
+            { r -> if State::is_paired_work(self.req[r]) { Cancelled } else { self.req[r] } for r: Req }
+        };
+        Self {
+            ..self,
+            req: req_after,
+            paired: None,
+            listeners: remaining_listeners,
+            waiters: remaining_waiters,
+            attached_request: if cancel_flight { None } else { self.attached_request },
+            attached_agent: if cancel_flight { None } else { self.attached_agent },
+        }
+    }
+
+    // The paired agent's RPC channel closes (e.g. pi quit or crashed).
+    action disconnect_paired(self, a: Agent) -> State {
+        require a in self.alive;
+        require self.paired == Some(a);
+        let listeners_after = self.listeners - {a};
+        let has_agent = any b: Agent { b in listeners_after };
+        let cancel_flight = self.attached_agent == Some(a);
+        let req_after = {
+            r -> if cancel_flight && self.req[r] == WithPaired {
+                Cancelled
+            } else if !has_agent && self.req[r] == QueuedPaired {
+                Cancelled
+            } else {
+                self.req[r]
+            }
+            for r: Req
+        };
+        Self {
+            ..self,
+            req: req_after,
+            paired: None,
+            alive: self.alive - {a},
+            listeners: listeners_after,
+            waiters: self.waiters - {a},
+            attached_request: if cancel_flight { None } else { self.attached_request },
+            attached_agent: if cancel_flight { None } else { self.attached_agent },
+        }
+    }
+
+    // An unpaired agent's RPC channel closes. Under BUG_UNPAIR_KEEPS_WAITERS,
+    // an already-unpaired agent has no disconnect timer to cancel orphaned work.
+    action disconnect_other(self, a: Agent) -> State {
+        require a in self.alive;
+        require self.paired != Some(a);
+        let listeners_after = self.listeners - {a};
+        let has_agent = self.paired != None || (any b: Agent { b in listeners_after });
+        let cancel_orphan = !has_agent && !BUG_UNPAIR_KEEPS_WAITERS;
+        let cancel_flight = self.attached_agent == Some(a) && !BUG_UNPAIR_KEEPS_WAITERS;
+        let req_after = {
+            r -> if cancel_flight && self.req[r] == WithPaired {
+                Cancelled
+            } else if cancel_orphan && self.req[r] == QueuedPaired {
+                Cancelled
+            } else {
+                self.req[r]
+            }
+            for r: Req
+        };
+        Self {
+            ..self,
+            req: req_after,
+            alive: self.alive - {a},
+            listeners: listeners_after,
+            waiters: self.waiters - {a},
+            attached_request: if cancel_flight { None } else { self.attached_request },
+            attached_agent: if cancel_flight { None } else { self.attached_agent },
+        }
+    }
+
+    // User cancels any active request (:AgentMode cancel).
+    action cancel(self, r: Req) -> State {
+        require self.req[r] != Unasked && !State::is_finished(self.req[r]);
+        let clear_session = self.session_active == Some(r);
+        let clear_attached = self.attached_request == Some(r);
+        Self {
+            ..self,
+            req: self.req.update(r, Cancelled),
+            session_active: if clear_session { None } else { self.session_active },
+            attached_request: if clear_attached { None } else { self.attached_request },
+            attached_agent: if clear_attached { None } else { self.attached_agent },
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any r: Req {
+                any {
+                    self.ask(r),
+                    self.start_next_in_session(r),
+                    self.finish_session(r),
+                    self.cancel(r),
+                }
+            },
+            any a: Agent {
+                any {
+                    self.pair(a),
+                    self.wait_for_request(a),
+                    self.disconnect_paired(a),
+                    self.disconnect_other(a),
+                }
+            },
+            any a: Agent, r: Req {
+                any {
+                    self.deliver(a, r),
+                    self.finish_paired(a, r),
+                }
+            },
+            self.unpair(),
+        }
+    }
+
+    // Every request has a state entry in req (inductive map domain guard).
+    fn total_req(self) -> Bool {
+        all r: Req { r in self.req.keys() }
+    }
+
+    // At most one request holds the serialized session, matching session_active.
+    fn single_session_flight(self) -> Bool {
+        (all r: Req { (self.req[r] == InSession) == (self.session_active == Some(r)) })
+        && (all r1: Req, r2: Req {
+            (self.req[r1] == InSession && self.req[r2] == InSession) ==> r1 == r2
+        })
+    }
+
+    // At most one request is with a paired/listening agent, matching attached_request.
+    fn single_paired_flight(self) -> Bool {
+        ((self.attached_request == None) == (self.attached_agent == None))
+        && (all r: Req { (self.req[r] == WithPaired) == (self.attached_request == Some(r)) })
+        && (all r1: Req, r2: Req {
+            (self.req[r1] == WithPaired && self.req[r2] == WithPaired) ==> r1 == r2
+        })
+    }
+
+    // No paired or queued-paired request is left stranded with no live agent.
+    fn no_orphaned_paired_work(self) -> Bool {
+        (match self.attached_agent {
+            Some(a) => a in self.alive,
+            None => true,
+        })
+        && (all r: Req { self.req[r] == QueuedPaired ==> self.has_attached_agent() })
+    }
+
+    // Paired agent is alive, waiters are a subset of live listeners.
+    fn live_endpoints(self) -> Bool {
+        (match self.paired {
+            Some(a) => a in self.alive,
+            None => true,
+        })
+        && (all a: Agent { a in self.waiters ==> (a in self.listeners && a in self.alive) })
+        && (all a: Agent { a in self.listeners ==> a in self.alive })
+    }
+
+    // A finished request never becomes active again.
+    fn finished_stays_finished(self, next: State) -> Bool {
+        all r: Req {
+            State::is_finished(self.req[r]) ==> next.req[r] == self.req[r]
+        }
+    }
+
+    // Every asked session request eventually settles.
+    fn session_requests_settle() -> Temporal {
+        all r: Req {
+            leads_to(
+                |s: State| s.req[r] == QueuedSession || s.req[r] == InSession,
+                |s: State| State::is_finished(s.req[r]),
+            )
+        }
+    }
+}
+
+model paired_lifecycle {
+    type Req = {r1, r2};
+    type Agent = {a1, a2};
+    const BUG_UNPAIR_KEEPS_WAITERS = false;
+    const BUG_DELIVER_OVERWRITES = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::single_session_flight,
+        State::single_paired_flight,
+        State::no_orphaned_paired_work,
+        State::live_endpoints,
+    ];
+    step_properties = [State::finished_stays_finished];
+    symmetry = [Req, Agent];
+    deadlock = false;
+}
+
+model session_liveness {
+    type Req = {r1, r2};
+    type Agent = {a1};
+    const BUG_UNPAIR_KEEPS_WAITERS = false;
+    const BUG_DELIVER_OVERWRITES = false;
+    init = State::init;
+    next = State::next;
+    properties = [State::session_requests_settle];
+    fairness = [
+        all r: Req { weakly_fair(|s: State| s.start_next_in_session(r)) },
+        all r: Req { weakly_fair(|s: State| s.finish_session(r)) },
+    ];
+    deadlock = false;
+}
+
+// Reproduces the bug where unpair leaves the paired agent's waiter behind,
+// so closing its channel later strands QueuedPaired / WithPaired requests.
+model bug_unpair_keeps_waiters {
+    ..paired_lifecycle;
+    const BUG_UNPAIR_KEEPS_WAITERS = true;
+    expect = invariant(State::no_orphaned_paired_work);
+}
+
+// Reproduces the bug where deliver() loops without checking attached_request,
+// overwriting the first in-flight request when two waiters exist.
+model bug_deliver_overwrites {
+    ..paired_lifecycle;
+    const BUG_DELIVER_OVERWRITES = true;
+    expect = invariant(State::single_paired_flight);
+}
+
+// Unbounded inductive safety proof over any number of requests and agents.
+model unbounded_safety {
+    const BUG_UNPAIR_KEEPS_WAITERS = false;
+    const BUG_DELIVER_OVERWRITES = false;
+    init = State::init;
+    next = State::next;
+    inductive = [
+        State::total_req,
+        State::single_session_flight,
+        State::single_paired_flight,
+        State::no_orphaned_paired_work,
+        State::live_endpoints,
+    ];
+    invariants = [
+        State::single_session_flight,
+        State::single_paired_flight,
+        State::no_orphaned_paired_work,
+        State::live_endpoints,
+    ];
+    step_properties = [State::finished_stays_finished];
+    deadlock = false;
+}

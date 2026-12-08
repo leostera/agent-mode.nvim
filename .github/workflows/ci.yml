@@ -33,3 +33,34 @@ jobs:
           echo "$HOME/luals/bin" >> "$GITHUB_PATH"
       - name: Type check
         run: make typecheck
+
+  spock:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install z3 and spock
+        run: |
+          sudo apt-get update && sudo apt-get install -y z3
+          version=v0.13.0
+          asset="spock-x86_64-unknown-linux-musl.tar.gz"
+          base="https://github.com/leostera/spock/releases/download/${version}"
+          curl -fsSL "${base}/${asset}" -o "${asset}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o SHA256SUMS.txt
+          grep "  ${asset}\$" SHA256SUMS.txt | sha256sum -c -
+          mkdir -p "$HOME/spock/bin"
+          tar -xzf "${asset}" -C "$HOME/spock/bin"
+          echo "$HOME/spock/bin" >> "$GITHUB_PATH"
+      - name: Check Spock specs
+        run: make spock
+
+  semguard:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: leostera/semguard@704c38fe3fa9a06b81f17b094c45a674e40afded # v0.8
+        with:
+          version: v0.8

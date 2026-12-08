@@ -1,4 +1,4 @@
-.PHONY: test test-live typecheck deps
+.PHONY: test test-live typecheck spock semguard deps
 
 # The plugins agent-mode uses, for the tests: in .deps/, or set SNACKS to
 # a checkout you already have.
@@ -26,3 +26,13 @@ LUA_LS ?= lua-language-server
 typecheck:
 	VIMRUNTIME=$$(nvim --clean --headless -c 'lua io.stdout:write(vim.env.VIMRUNTIME)' +qa) \
 	  $(LUA_LS) --check . --checklevel=Warning --configpath=.luarc.json
+
+# Check Spock formal specifications (concrete models, bug models, and unbounded proofs).
+SPOCK ?= spock
+spock:
+	$(SPOCK) test specs/
+
+# Check SemGuard semantic rules.
+SEMGUARD ?= semguard
+semguard:
+	$(SEMGUARD) check --no-server

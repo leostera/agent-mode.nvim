@@ -795,4 +795,50 @@ H.test("a paired agent (as pi-nvim pairs) takes requests until it goes away", fu
   agent_mode.dismiss(true)
 end)
 
+H.test("unpairing while a paired agent has a queued or active request finishes it instead of hanging", function()
+  H.buffer({ "local a = 1" }, "lua")
+  agent_mode.setup({ keymap = false, agent = function()
+    error("no agent should start while one is paired")
+  end })
+  local replies = {}
+  local bridge = vim.system({ agent_mode.mcp_server, "--server", vim.v.servername }, {
+    stdin = true,
+    stdout = function(_, data)
+      for line in (data or ""):gmatch("[^\n]+") do
+        local ok, message = pcall(vim.json.decode, line)
+        if ok and message.id then
+          replies[message.id] = ((message.result or {}).content or {})[1]
+        end
+      end
+    end,
+  })
+  local function send(id, method, params)
+    bridge:write(vim.json.encode({ jsonrpc = "2.0", id = id, method = method, params = params }) .. "\n")
+  end
+  send(1, "initialize", {})
+  send(2, "tools/call", { name = "pair", arguments = { agent = "pi (demo)" } })
+  H.truthy(vim.wait(10000, function() return agent_mode.paired() ~= nil end, 20), "paired")
+  send(3, "tools/call", { name = "wait_for_request", arguments = { timeout_seconds = 30 } })
+  -- Wait until the waiter is registered, then ask two requests: r1 goes in flight, r2 queues.
+  vim.wait(200)
+  local done1, err1, done2, err2 = false, nil, false, nil
+  agent_mode.run("q1", { position = { row = 1, col = 0 }, on_done = function(e) done1, err1 = true, e end })
+  H.truthy(vim.wait(10000, function() return replies[3] ~= nil end, 20), "q1 delivered")
+  agent_mode.run("q2", { position = { row = 1, col = 0 }, on_done = function(e) done2, err2 = true, e end })
+  -- Unpair over a second bridge while bridge 1 is still open (as pi-nvim /nvim off does).
+  local unpair_done = false
+  vim.system({ agent_mode.mcp_server, "--server", vim.v.servername }, {
+    stdin = vim.json.encode({ jsonrpc = "2.0", id = 1, method = "initialize", params = {} })
+      .. "\n"
+      .. vim.json.encode({ jsonrpc = "2.0", id = 2, method = "tools/call", params = { name = "unpair", arguments = {} } })
+      .. "\n",
+  }, function()
+    unpair_done = true
+  end)
+  H.truthy(vim.wait(10000, function() return unpair_done and done1 and done2 end, 20), "both requests ended on unpair")
+  H.eq(nil, agent_mode.paired())
+  H.truthy(err1 and err2, "both ended with an error instead of hanging")
+  bridge:kill(15)
+end)
+
 H.run()

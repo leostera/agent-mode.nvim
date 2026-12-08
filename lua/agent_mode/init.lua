@@ -57,6 +57,7 @@ local axo_busy = false
 local waiters = {} -- pending wait_for_request calls: { settle = fun(text), timer, channel }
 local attach_queue = {} -- requests waiting for the paired agent
 local attached_request = nil -- the request the paired agent is working on
+local attached_channel = nil -- RPC channel of the agent holding attached_request
 local attached_seen = nil -- when a listening agent last asked for a request
 ---@type { agent: string, channel: integer, timer: uv.uv_timer_t }|nil
 local paired = nil -- an agent that paired with the pair tool
@@ -194,6 +195,7 @@ end
 
 local start_next_delegated -- defined with the Axo flow below
 local start_next_in_session -- defined with start_agent
+local deliver -- defined with attached agents
 local reload_changed -- defined next to sync_from_disk
 
 local function finish(request, err)
@@ -211,6 +213,8 @@ local function finish(request, err)
   end
   if attached_request == request then
     attached_request = nil
+    attached_channel = nil
+    vim.schedule(deliver)
   end
   if request.stop then
     pcall(request.stop)
@@ -578,20 +582,36 @@ local function prune_waiters()
   end, waiters)
 end
 
+--- Release waiting listeners for `channel` (or all if nil).
+local function release_waiters(channel, message)
+  local kept = {}
+  for _, waiter in ipairs(waiters) do
+    if channel == nil or waiter.channel == channel then
+      waiter.timer:stop()
+      waiter.timer:close()
+      waiter.settle(message)
+    else
+      kept[#kept + 1] = waiter
+    end
+  end
+  waiters = kept
+end
+
 local function paired_name()
   return paired and paired.agent or "the paired agent"
 end
 
---- Hand waiting requests to listening agents.
-local function deliver()
+--- Hand waiting requests to listening agents, one in flight at a time.
+deliver = function()
   prune_waiters()
-  while #waiters > 0 and #attach_queue > 0 do
+  while not attached_request and #waiters > 0 and #attach_queue > 0 do
     local request = table.remove(attach_queue, 1)
     if not request.finished then
       local waiter = table.remove(waiters, 1)
       waiter.timer:stop()
       waiter.timer:close()
       attached_request = request
+      attached_channel = waiter.channel
       request.answered_by = paired and paired.agent:match("^%S+") or nil
       request.spinner:set_status("with " .. paired_name() .. "…")
       -- The first request to a listening agent carries everything, with the
@@ -616,8 +636,9 @@ local function hand_to_attached(request)
   deliver()
 end
 
---- Forget the paired agent; requests waiting for it or with it end.
+--- Forget the paired agent; release its waiters and end orphaned work.
 local function unpair(reason)
+  local old_channel = paired and paired.channel or nil
   if paired then
     paired.timer:stop()
     paired.timer:close()
@@ -625,13 +646,16 @@ local function unpair(reason)
   end
   paired = nil
   attached_introduced = false
+  if old_channel then
+    release_waiters(old_channel, "The user unpaired you from Neovim. Stop listening.")
+  end
   prune_waiters()
+  if attached_request and not attached_request.finished and (#waiters == 0 or attached_channel == old_channel) then
+    finish(attached_request, "the paired agent went away")
+  end
   if #waiters == 0 then
     for _, request in ipairs(vim.list_slice(attach_queue, 1, #attach_queue)) do
       finish(request, "no agent is paired any more")
-    end
-    if attached_request and not attached_request.finished then
-      finish(attached_request, "the paired agent went away")
     end
   end
 end
@@ -709,8 +733,8 @@ local function take_context(on_done)
 end
 
 function tools.wait_for_request(args, done)
-  -- Asking for the next request finishes the one before.
-  if attached_request and not attached_request.finished then
+  -- Asking for the next request finishes the one this agent held before.
+  if attached_request and not attached_request.finished and (attached_channel == nil or attached_channel == args._channel) then
     finish(attached_request, nil)
   end
   attached_seen = vim.uv.now()
@@ -873,8 +897,13 @@ function tools.pair(args, done)
     return done("pair needs the bridge's channel", true)
   end
   if paired then
+    local old_channel = paired.channel
     paired.timer:stop()
     paired.timer:close()
+    release_waiters(old_channel, "The user unpaired you from Neovim. Stop listening.")
+    if attached_request and not attached_request.finished and attached_channel == old_channel then
+      finish(attached_request, "the paired agent was replaced")
+    end
   end
   local agent = type(args.agent) == "string" and args.agent ~= "" and args.agent or "an agent"
   local timer = assert(vim.uv.new_timer())
@@ -1194,12 +1223,8 @@ end
 --- agent is let go (its wait_for_request returns).
 function M.new_session()
   conversation = nil
-  for _, waiter in ipairs(waiters) do
-    waiter.timer:stop()
-    waiter.timer:close()
-    waiter.settle("The user unpaired you from Neovim. Stop listening.")
-  end
-  waiters, attached_seen, attached_introduced = {}, nil, false
+  release_waiters(nil, "The user unpaired you from Neovim. Stop listening.")
+  attached_seen, attached_introduced = nil, false
   if paired then
     unpair("unpaired")
   end

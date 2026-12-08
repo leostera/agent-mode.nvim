@@ -1,0 +1,247 @@
+// Rebase and stale-line safety for concurrent buffer edits in
+// lua/agent_mode/edits.lua and lua/agent_mode/init.lua.
+//
+// Models a buffer whose lines can be inserted, deleted, or modified while
+// requests hold snapshots with extmark-tracked cursor lines. Applying an
+// edit shifts its target line by how far the cursor extmark moved, and
+// refuses the edit unless the target line still matches the snapshot.
+
+type Req;
+
+const INIT_LINES: Int;
+const MAX_LINES: Int;
+const MAX_VER: Int;
+const CHECK_SNAPSHOT: Bool;
+const APPLY_SHIFT: Bool;
+
+struct Line {
+    id: Int,
+    ver: Int,
+}
+
+type ReqPhase =
+    | Idle
+    | Snapshotted {
+        cursor_id: Int,
+        snap_row: Int,
+        target_row: Int,
+        target_line: Line,
+    }
+    | Applied
+    | Rejected
+
+struct State {
+    buf: Seq<Line>,
+    next_id: Int,
+    req: Map<Req, ReqPhase>,
+    clobbered: Bool,
+}
+
+fn find_id_from(buf: Seq<Line>, id: Int, i: Int) -> Option<Int> {
+    if i >= buf.len() {
+        None
+    } else if buf[i].id == id {
+        Some(i)
+    } else {
+        find_id_from(buf, id, i + 1)
+    }
+}
+
+fn insert_at(buf: Seq<Line>, pos: Int, line: Line, i: Int) -> Seq<Line> {
+    if i == buf.len() {
+        if pos == i { [line] } else { [] }
+    } else if pos == i {
+        [line] ++ [buf[i]] ++ insert_at(buf, pos, line, i + 1)
+    } else {
+        [buf[i]] ++ insert_at(buf, pos, line, i + 1)
+    }
+}
+
+fn remove_at(buf: Seq<Line>, pos: Int, i: Int) -> Seq<Line> {
+    if i >= buf.len() {
+        []
+    } else if i == pos {
+        remove_at(buf, pos, i + 1)
+    } else {
+        [buf[i]] ++ remove_at(buf, pos, i + 1)
+    }
+}
+
+fn make_lines(n: Int) -> Seq<Line> {
+    if n <= 0 {
+        []
+    } else {
+        make_lines(n - 1).push(Line { id: n - 1, ver: 0 })
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            buf: make_lines(INIT_LINES),
+            next_id: INIT_LINES,
+            req: { r -> Idle for r: Req },
+            clobbered: false,
+        }
+    }
+
+    // Request takes a snapshot of the cursor line and chooses a target line to edit.
+    action snapshot(self, r: Req) -> State {
+        require self.req[r] == Idle;
+        require self.buf.len() > 0;
+        let cursor_row = one_of(0..self.buf.len());
+        let target_row = one_of(0..self.buf.len());
+        let phase = Snapshotted {
+            cursor_id: self.buf[cursor_row].id,
+            snap_row: cursor_row,
+            target_row: target_row,
+            target_line: self.buf[target_row],
+        };
+        Self { ..self, req: self.req.update(r, phase) }
+    }
+
+    // User (or another edit) inserts a new line anywhere in the buffer.
+    action insert_line(self) -> State {
+        require self.buf.len() < MAX_LINES;
+        require self.next_id < MAX_LINES;
+        let pos = one_of(0..=self.buf.len());
+        let fresh = Line { id: self.next_id, ver: 0 };
+        Self {
+            ..self,
+            buf: insert_at(self.buf, pos, fresh, 0),
+            next_id: self.next_id + 1,
+        }
+    }
+
+    // User edits an existing line, bumping its version.
+    action modify_line(self) -> State {
+        require self.buf.len() > 0;
+        let pos = one_of(0..self.buf.len());
+        let cur = self.buf[pos];
+        require cur.ver < MAX_VER;
+        Self {
+            ..self,
+            buf: self.buf.update(pos, Line { id: cur.id, ver: cur.ver + 1 }),
+        }
+    }
+
+    // User deletes a line from the buffer (keeping at least one line).
+    action delete_line(self) -> State {
+        require self.buf.len() > 1;
+        let pos = one_of(0..self.buf.len());
+        Self { ..self, buf: remove_at(self.buf, pos, 0) }
+    }
+
+    // Agent submits an edit: shift by how far the cursor extmark moved, check
+    // the target line matches the snapshot, and either apply or reject cleanly.
+    action apply_edit(self, r: Req) -> State {
+        require let Snapshotted { cursor_id, snap_row, target_row, target_line } = self.req[r];
+        let now_cursor = find_id_from(self.buf, cursor_id, 0);
+        let shift = match now_cursor {
+            Some(row) => if APPLY_SHIFT { row - snap_row } else { 0 },
+            None => 0,
+        };
+        let dst = target_row + shift;
+        let in_bounds = dst >= 0 && dst < self.buf.len();
+        let unchanged = in_bounds && self.buf[dst] == target_line;
+        let can_apply = if CHECK_SNAPSHOT {
+            now_cursor != None && unchanged
+        } else {
+            in_bounds
+        };
+        if can_apply {
+            let cur = self.buf[dst];
+            let updated = if cur.ver < MAX_VER {
+                Line { id: cur.id, ver: cur.ver + 1 }
+            } else {
+                cur
+            };
+            Self {
+                ..self,
+                buf: self.buf.update(dst, updated),
+                req: self.req.update(r, Applied),
+                clobbered: self.clobbered || !unchanged,
+            }
+        } else {
+            Self { ..self, req: self.req.update(r, Rejected) }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any r: Req {
+                any {
+                    self.snapshot(r),
+                    self.apply_edit(r),
+                }
+            },
+            self.insert_line(),
+            self.modify_line(),
+            self.delete_line(),
+        }
+    }
+
+    // An applied edit never overwrites a line that changed or moved away.
+    fn never_clobbers_changed_line(self) -> Bool {
+        !self.clobbered
+    }
+
+    // Every line in the buffer keeps a distinct logical id.
+    fn distinct_line_ids(self) -> Bool {
+        all i in 0..self.buf.len(), j in 0..self.buf.len() {
+            (i != j) ==> (self.buf[i].id != self.buf[j].id)
+        }
+    }
+
+    // A rejected edit never mutates the buffer.
+    fn rejected_leaves_buffer_intact(self, next: State) -> Bool {
+        all r: Req {
+            (self.req[r] != Rejected && next.req[r] == Rejected) ==> next.buf == self.buf
+        }
+    }
+
+    // Reachability check: a rebased edit can still apply after a line is inserted.
+    fn shifted_edit_can_apply() -> Temporal {
+        possibly(|s: State| s.buf.len() > INIT_LINES && (any r: Req { s.req[r] == Applied }))
+    }
+}
+
+model rebase_safe {
+    type Req = {r1, r2};
+    const INIT_LINES = 2;
+    const MAX_LINES = 3;
+    const MAX_VER = 2;
+    const CHECK_SNAPSHOT = true;
+    const APPLY_SHIFT = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::never_clobbers_changed_line,
+        State::distinct_line_ids,
+    ];
+    step_properties = [State::rejected_leaves_buffer_intact];
+    symmetry = [Req];
+    deadlock = false;
+}
+
+// Reproduces what happens if snapshot comparison is skipped: edits clobber
+// modified or shifted lines.
+model bug_unchecked_apply {
+    ..rebase_safe;
+    const CHECK_SNAPSHOT = false;
+    expect = invariant(State::never_clobbers_changed_line);
+}
+
+// Verifies that rebasing is not vacuous: an edit still lands after insertions.
+model rebase_progress {
+    type Req = {r1};
+    const INIT_LINES = 2;
+    const MAX_LINES = 3;
+    const MAX_VER = 1;
+    const CHECK_SNAPSHOT = true;
+    const APPLY_SHIFT = true;
+    init = State::init;
+    next = State::next;
+    properties = [State::shifted_edit_can_apply];
+    deadlock = false;
+}
