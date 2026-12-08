@@ -82,8 +82,18 @@ local TOPICS = {
   "<module name> (e.g. 'telescope.builtin', 'vim.lsp.buf')",
 }
 
+--- The names of the lazy.nvim plugins, or nil without lazy.nvim.
+--- @return string[]|nil
+function M.plugin_names()
+  local plugins = lazy_plugins()
+  return plugins and vim.tbl_map(function(p)
+    return p.name
+  end, plugins) or nil
+end
+
 --- A short overview for the prompt, so the agent need not spend a step on it.
-function M.summary(bufnr)
+--- `opts.plugins = false` leaves the plugins out (the intro has them).
+function M.summary(bufnr, opts)
   local version = vim.version()
   local parts = { string.format("Neovim %d.%d.%d", version.major, version.minor, version.patch) }
   local notable = {
@@ -101,7 +111,7 @@ function M.summary(bufnr)
     return client.name .. " (" .. table.concat(has, ", ") .. ")"
   end, vim.lsp.get_clients({ bufnr = bufnr }))
   parts[#parts + 1] = "language servers on this buffer: " .. (#servers > 0 and table.concat(servers, ", ") or "none")
-  local plugins = lazy_plugins()
+  local plugins = not (opts and opts.plugins == false) and lazy_plugins() or nil
   if plugins then
     parts[#parts + 1] = "plugins (lazy.nvim): " .. table.concat(vim.tbl_map(function(p)
       return p.name

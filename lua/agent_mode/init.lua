@@ -60,6 +60,7 @@ local attached_request = nil -- the request the paired agent is working on
 local attached_seen = nil -- when a listening agent last asked for a request
 ---@type { agent: string, channel: integer, timer: uv.uv_timer_t }|nil
 local paired = nil -- an agent that paired with the pair tool
+local attached_introduced = false -- the paired or listening agent had the intro
 
 local function notify(message, level)
   vim.notify("agent-mode: " .. message, level or vim.log.levels.INFO)
@@ -417,10 +418,48 @@ end
 
 --- The request or context as text for the agent: its id, then where the
 --- user is and what they asked.
+--- How requests look in brief, and what they leave out: said once to an
+--- agent that gets them in brief (see render).
+local BRIEF_FORMAT = [[
+Requests from Neovim come in brief: a first line "Neovim request
+(context_id ...)", then the instruction, then file:line:column with facts
+(filetype, "unsaved" when the buffer differs from the file on disk, the
+selection, the buffer's length, its language servers, "rename ok" when
+lsp_rename works there, how many code actions there are), any diagnostics on
+the cursor line, and the selected lines or a few around the cursor, numbered
+as in the buffer, ">" on the cursor line. For more: read the file when it is
+saved, or call get_context with the context_id (the whole context, with the
+code actions listed) or with start_line/end_line (those lines of the buffer).]]
+
+--- What an agent working in this Neovim should know once, not with every
+--- request: this Neovim, and how requests come.
+local function intro()
+  local version = vim.version()
+  local parts = { string.format("Neovim %d.%d.%d", version.major, version.minor, version.patch) }
+  local plugins = introspect.plugin_names()
+  if plugins then
+    parts[#parts + 1] = "plugins (lazy.nvim): " .. table.concat(plugins, ", ")
+  end
+  return "This Neovim: " .. table.concat(parts, "; ") .. ".\n\n" .. BRIEF_FORMAT
+end
+
 --- `range` picks the lines to show; by default the selection, or the
---- cursor line and context_lines around it.
-local function render(ctx, range)
+--- cursor line and context_lines around it. `brief` is for an agent that
+--- had the intro (see intro()): just what is new about this request.
+local function render(ctx, range, brief, with_intro)
   local snapshot = ctx.snapshot
+  if brief then
+    local servers = vim.tbl_map(function(client)
+      return client.name
+    end, vim.lsp.get_clients({ bufnr = snapshot.bufnr }))
+    return string.format("%s (context_id %s)", ctx.spinner and "Neovim request" or "Neovim context", ctx.id)
+      .. "\n"
+      .. context.render_brief(snapshot, ctx.instruction or "(none: the agent asked where the user is)", {
+        can_rename = lsp.can_rename(snapshot.bufnr),
+        code_actions = ctx.code_actions,
+        servers = servers,
+      }, range or M.config.context_lines, vim.fn.getcwd())
+  end
   local body = context.render(snapshot, ctx.instruction or "(none: the agent asked where the user is)", {
     can_rename = lsp.can_rename(snapshot.bufnr),
     code_actions = ctx.code_actions,
@@ -430,7 +469,7 @@ local function render(ctx, range)
     head = string.format("Request from Neovim. context_id: %s", ctx.id)
   end
   if M.config.luamode then
-    head = head .. "\nNeovim: " .. introspect.summary(snapshot.bufnr)
+    head = head .. "\nNeovim: " .. introspect.summary(snapshot.bufnr, { plugins = not with_intro })
   end
   return head .. "\n\n" .. body
 end
@@ -440,9 +479,18 @@ end
 --- Run a new agent for the request; it works through the MCP tools and the
 --- request ends when it exits.
 local function start_agent(request)
-  local prompt = render(request)
-  request.log.prompt = prompt
   request.session = current_session()
+  -- A session remembers: its first request carries everything and the
+  -- intro, the ones after come in brief. Without one, each is complete.
+  local prompt
+  if request.session and request.session.started then
+    prompt = render(request, nil, true)
+  elseif request.session then
+    prompt = render(request, nil, false, true) .. "\n\n" .. intro()
+  else
+    prompt = render(request)
+  end
+  request.log.prompt = prompt
   local command, command_err = agent_command(prompt)
   if not command then
     return finish(request, command_err)
@@ -540,7 +588,15 @@ local function deliver()
       attached_request = request
       request.answered_by = paired and paired.agent:match("^%S+") or nil
       request.spinner:set_status("with " .. paired_name() .. "…")
-      request.log.prompt = render(request)
+      -- The first request to a listening agent carries everything, with the
+      -- intro; after that, and always for pi-nvim (which puts the intro in
+      -- pi's system prompt), requests come in brief.
+      if attached_introduced then
+        request.log.prompt = render(request, nil, true)
+      else
+        request.log.prompt = render(request, nil, false, true) .. "\n\n" .. intro()
+        attached_introduced = true
+      end
       waiter.settle(request.log.prompt)
     end
   end
@@ -562,6 +618,7 @@ local function unpair(reason)
     notify(paired.agent .. " " .. reason)
   end
   paired = nil
+  attached_introduced = false
   prune_waiters()
   if #waiters == 0 then
     for _, request in ipairs(vim.list_slice(attach_queue, 1, #attach_queue)) do
@@ -682,10 +739,10 @@ function tools.get_context(args, done)
     if not ctx then
       return done(err, true)
     end
-    return done(render(ctx, range))
+    return done(render(ctx, range, range ~= nil))
   end
   take_context(function(ctx)
-    done(render(ctx, range))
+    done(render(ctx, range, range ~= nil))
   end)
 end
 
@@ -816,6 +873,7 @@ function tools.pair(args, done)
   local agent = type(args.agent) == "string" and args.agent ~= "" and args.agent or "an agent"
   local timer = assert(vim.uv.new_timer())
   paired = { agent = agent, channel = channel, timer = timer }
+  attached_introduced = true -- the pair result carries the intro
   -- The agent going away (pi quit) closes its channel.
   timer:start(2000, 2000, vim.schedule_wrap(function()
     if paired and paired.timer == timer and not channel_alive(channel) then
@@ -823,7 +881,7 @@ function tools.pair(args, done)
     end
   end))
   notify("paired with " .. agent .. "; requests at your cursor go to it")
-  done(string.format("Paired with Neovim %s in %s.", vim.v.servername, vim.fn.fnamemodify(vim.fn.getcwd(), ":~")))
+  done(string.format("Paired with Neovim %s in %s.\n\n%s", vim.v.servername, vim.fn.fnamemodify(vim.fn.getcwd(), ":~"), intro()))
 end
 
 function tools.unpair(_, done)
@@ -1135,7 +1193,7 @@ function M.new_session()
     waiter.timer:close()
     waiter.settle("The user unpaired you from Neovim. Stop listening.")
   end
-  waiters, attached_seen = {}, nil
+  waiters, attached_seen, attached_introduced = {}, nil, false
   if paired then
     unpair("unpaired")
   end

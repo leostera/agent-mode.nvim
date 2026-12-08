@@ -516,7 +516,7 @@ H.test("requests share one session and run one at a time", function()
   agent_mode.setup({
     keymap = false,
     agent = function(request)
-      calls[#calls + 1] = { session = request.session, at = vim.uv.hrtime() }
+      calls[#calls + 1] = { session = request.session, at = vim.uv.hrtime(), prompt = request.prompt }
       local command = fake_command(request, { actions = { { type = "message", text = "ok" } } }, 0.3)
       command.session_id = request.session.id or "sess-1"
       return command
@@ -529,6 +529,9 @@ H.test("requests share one session and run one at a time", function()
   H.truthy(vim.wait(5000, function() return done == 2 end, 20))
   H.eq({ started = false }, calls[1].session, "the first request starts it")
   H.eq({ id = "sess-1", started = true }, calls[2].session, "the second continues it")
+  H.contains(calls[1].prompt, "Requests from Neovim come in brief", "the first carries the intro")
+  H.contains(calls[2].prompt, "Neovim request (context_id ", "the second comes in brief")
+  H.truthy(not calls[2].prompt:find("Requests from Neovim come in brief", 1, true), "without the intro again")
   H.truthy((calls[2].at - calls[1].at) / 1e6 >= 300, "the second waited for the first")
   H.eq("sess-1", agent_mode.session().id)
   agent_mode.new_session()
@@ -753,8 +756,12 @@ H.test("a paired agent (as pi-nvim pairs) takes requests until it goes away", fu
   local done, err = false, nil
   agent_mode.run("what is a?", { position = { row = 1, col = 6 }, on_done = function(e) done, err = true, e end })
   H.truthy(vim.wait(10000, function() return replies[3] ~= nil end, 20), "the request reached the agent")
-  local id = replies[3].text:match("context_id: (%x+)")
+  local id = replies[3].text:match("context_id:? (%x+)")
   H.truthy(id, replies[3].text)
+  -- The intro came once, with the pairing; the request is brief.
+  H.contains(replies[2].text, "Requests from Neovim come in brief")
+  H.contains(replies[3].text, "Neovim request (context_id " .. id .. ")\nInstruction: what is a?\n")
+  H.truthy(#replies[3].text < 200, "brief: " .. #replies[3].text .. " bytes:\n" .. replies[3].text)
   -- pi answered in words only; pi-nvim finishes with that reply.
   send(4, "tools/call", { name = "finish", arguments = { context_id = id, reply = "a is **1**." } })
   H.truthy(vim.wait(10000, function() return done end, 20), "the request finished")

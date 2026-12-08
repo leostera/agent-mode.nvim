@@ -11,7 +11,7 @@ local prompt = io.stdin:read("*a") or ""
 if os.getenv("AGENT_MODE_FAKE_STDIN") then
   vim.fn.writefile(vim.split(prompt, "\n", { plain = true }), os.getenv("AGENT_MODE_FAKE_STDIN"))
 end
-local id = prompt:match("context_id: (%x+)") or ""
+local id = prompt:match("context_id:? (%x+)") or ""
 local mcp = vim.json.decode(os.getenv("AGENT_MODE_FAKE_MCP"))
 local calls = vim.json.decode(os.getenv("AGENT_MODE_FAKE_CALLS") or "[]")
 
@@ -44,7 +44,7 @@ for _, call in ipairs(calls) do
       if ok and message.id == 2 then
         local result = message.result or {}
         local text = ((result.content or {})[1] or {}).text or ""
-        id = text:match("context_id: (%x+)") or id
+        id = text:match("context_id:? (%x+)") or id
         results[#results + 1] = (result.isError and "ERROR " or "") .. text
       end
     end

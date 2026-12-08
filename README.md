@@ -185,7 +185,9 @@ the buffer, renames with the language server, answers under your line. When
 the turn ends the request is done; if pi only replied in words, the reply is
 shown under the line. `/nvim off` unpairs, and so does quitting pi. The pi
 footer shows which Neovim it is paired with, and Neovim says when it pairs
-and unpairs.
+and unpairs. What this Neovim has and how requests read go into pi's system prompt
+once, while paired, so each request is a few lines: the instruction, where
+it is, and the selected lines (or a few around the cursor).
 
 **Claude Code, Codex, OpenCode.** They cannot be handed messages from outside,
 so they pair by listening: add the nvim-mcp server once, then tell the agent

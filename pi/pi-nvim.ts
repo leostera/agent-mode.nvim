@@ -134,13 +134,14 @@ class Bridge {
 	}
 }
 
+/** Added to the system prompt while paired, so requests can be brief. */
 const guidance = [
-	"The user asked this from Neovim, which is paired with this session (pi-nvim).",
-	"Do it with the nvim-mcp tools and the context_id below: edit for their buffer (never your file tools",
-	"for it: it may have unsaved changes), lsp_rename or code_action when listed, show_answer or just",
-	"your reply for answers (your reply is shown under their line when you use neither), and run_lua",
-	"for what only Neovim has. Keep answers short. The request finishes when your turn ends; do not call",
-	"wait_for_request or finish.",
+	"This session is paired with the user's Neovim (pi-nvim): messages that start with \"Neovim request\"",
+	"are requests the user made at their cursor there. Do each with the nvim-mcp tools and its context_id:",
+	"edit for their buffer (never your file tools for it: it may have unsaved changes), lsp_rename or",
+	"code_action when available, show_answer or just your reply for answers (your reply is shown under",
+	"their line when you use neither), and run_lua for what only Neovim has. Keep answers short. A request",
+	"finishes when your turn ends; do not call wait_for_request or finish.",
 ].join(" ");
 
 export default function (pi: ExtensionAPI) {
@@ -158,7 +159,7 @@ export default function (pi: ExtensionAPI) {
 	};
 	registerTools(process.env.NVIM_MCP_SERVER);
 
-	type Link = { bridge: Bridge; neovim: Neovim };
+	type Link = { bridge: Bridge; neovim: Neovim; intro: string };
 	let link: Link | null = null;
 	let busy = false; // a run is going (agent_start .. agent_settled)
 	let reply = ""; // the assistant's last words in the current run
@@ -182,7 +183,7 @@ export default function (pi: ExtensionAPI) {
 		while (link === mine) {
 			const result = await mine.bridge.call("wait_for_request", { timeout_seconds: 3600 });
 			if (link !== mine) return;
-			const id = result.text.match(/context_id: (\w+)/)?.[1];
+			const id = result.text.match(/context_id:? (\w+)/)?.[1];
 			if (result.error && /^(Lost Neovim|No Neovim|nvim-mcp exited)/.test(result.text)) {
 				return unlink("Neovim went away; unpaired.");
 			}
@@ -192,9 +193,8 @@ export default function (pi: ExtensionAPI) {
 			const done = new Promise<void>((settle) => {
 				turnDone = settle;
 			});
-			const message = `${guidance}\n\n${result.text}`;
-			if (busy) pi.sendUserMessage(message, { deliverAs: "followUp" });
-			else pi.sendUserMessage(message);
+			if (busy) pi.sendUserMessage(result.text, { deliverAs: "followUp" });
+			else pi.sendUserMessage(result.text);
 			await done;
 			turnDone = null;
 			if (link !== mine) return;
@@ -214,7 +214,10 @@ export default function (pi: ExtensionAPI) {
 			bridge.close();
 			return say(`Could not pair: ${result.text}`, "error");
 		}
-		mine = { bridge, neovim };
+		// The pair result: "Paired with ...", then what this Neovim is and how
+		// its requests read, for the system prompt.
+		const intro = result.text.split("\n\n").slice(1).join("\n\n");
+		mine = { bridge, neovim, intro };
 		link = mine;
 		registerTools(neovim.address); // the tools act on this Neovim too
 		setStatus(`nvim: ${tilde(neovim.cwd)}`);
@@ -225,6 +228,10 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => {
 		setStatus = (text) => ctx.ui.setStatus("nvim", text);
 		say = (text, level = "info") => ctx.ui.notify(text, level);
+	});
+	pi.on("before_agent_start", (event) => {
+		if (!link) return;
+		return { systemPrompt: `${event.systemPrompt}\n\n${guidance}\n\n${link.intro}` };
 	});
 	pi.on("agent_start", () => {
 		busy = true;
