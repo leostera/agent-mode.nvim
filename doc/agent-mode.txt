@@ -49,7 +49,10 @@ Check your setup with: >vim
                                                            *<Plug>(AgentMode)*
 <Plug>(AgentMode)       Normal and Visual mode. Open the prompt below the
                         cursor and ask about, or change, the code at the
-                        cursor or in the selection.
+                        cursor or in the selection. In the prompt, <CR>
+                        sends, <C-j> or <S-CR> starts a new line, and
+                        <Up>/<Down> on the first/last line go through
+                        what you asked before.
 
 ==============================================================================
 3. USAGE                                                    *agent-mode-usage*

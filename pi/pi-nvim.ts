@@ -138,10 +138,11 @@ class Bridge {
 const guidance = [
 	"This session is paired with the user's Neovim (pi-nvim): messages that start with \"Neovim request\"",
 	"are requests the user made at their cursor there. Do each with the nvim-mcp tools and its context_id:",
-	"edit for their buffer (never your file tools for it: it may have unsaved changes), lsp_rename or",
-	"code_action when available, show_answer or just your reply for answers (your reply is shown under",
-	"their line when you use neither), and run_lua for what only Neovim has. Keep answers short. A request",
-	"finishes when your turn ends; do not call wait_for_request or finish.",
+	"edit for their buffer (never your file tools for it: it may have unsaved changes), lsp_rename for",
+	"renames (it says when the language server cannot), get_context for the code actions or other lines,",
+	"show_answer or just your reply for answers (your reply is shown under their line when you use",
+	"neither), and run_lua for what only Neovim has. Keep answers short. A request finishes when your turn",
+	"ends; do not call wait_for_request or finish.",
 ].join(" ");
 
 export default function (pi: ExtensionAPI) {

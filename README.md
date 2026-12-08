@@ -122,6 +122,7 @@ point at it with `cmd = vim.fn.expand("~/.local/bin/claude")`.
 | Key | Where | What |
 | --- | --- | --- |
 | your `<Plug>(AgentMode)` key | normal, visual | Ask about, or change, the code at the cursor (or the selection) |
+| `<C-j>` or `<S-CR>` | in the prompt | Start a new line; the box grows with it, and `<CR>` sends |
 | `<CR>` | on a line with an answer | Step into the answer to scroll, select, and yank; `q` to go back |
 | `]a` / `[a` | while answers are shown | Jump to the next / previous answer |
 | `<Esc>` | while answers are shown | Dismiss the answer nearest the cursor |

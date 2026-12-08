@@ -178,10 +178,16 @@ local function agent_name()
   return type(M.config.agent) == "string" and M.config.agent or "agent"
 end
 
+--- The first line of a multiline instruction, marked as cut.
+local function first_line(text)
+  local line = text:match("^[^\n]*")
+  return line == text and text or (line .. " …")
+end
+
 local function show_answer(request, text)
   answer.show(request.snapshot.bufnr, answer_row(request), text, {
     -- Named for who answered: the paired agent ("pi (project)" -> "pi").
-    title = (request.answered_by or agent_name()) .. ": " .. (request.instruction or "answer"),
+    title = (request.answered_by or agent_name()) .. ": " .. first_line(request.instruction or "answer"),
     keys = M.config.answer_keymaps,
   })
 end
@@ -421,15 +427,17 @@ end
 --- How requests look in brief, and what they leave out: said once to an
 --- agent that gets them in brief (see render).
 local BRIEF_FORMAT = [[
-Requests from Neovim come in brief: a first line "Neovim request
-(context_id ...)", then the instruction, then file:line:column with facts
-(filetype, "unsaved" when the buffer differs from the file on disk, the
-selection, the buffer's length, its language servers, "rename ok" when
-lsp_rename works there, how many code actions there are), any diagnostics on
-the cursor line, and the selected lines or a few around the cursor, numbered
-as in the buffer, ">" on the cursor line. For more: read the file when it is
-saved, or call get_context with the context_id (the whole context, with the
-code actions listed) or with start_line/end_line (those lines of the buffer).]]
+Requests from Neovim come in brief:
+
+  Neovim request (context_id ...)
+  path/to/file.ts:44:6        (the cursor: line 44, column 6)
+  44 |   the selected lines, or a few around the cursor, numbered as in the buffer
+  ^ the user's instruction
+
+The buffer may have unsaved changes, so for other lines call get_context with
+the context_id and start_line/end_line rather than reading the file; with
+only the context_id it gives everything (diagnostics, whether lsp_rename
+works there, the code actions to pick from).]]
 
 --- What an agent working in this Neovim should know once, not with every
 --- request: this Neovim, and how requests come.
@@ -449,16 +457,14 @@ end
 local function render(ctx, range, brief, with_intro)
   local snapshot = ctx.snapshot
   if brief then
-    local servers = vim.tbl_map(function(client)
-      return client.name
-    end, vim.lsp.get_clients({ bufnr = snapshot.bufnr }))
     return string.format("%s (context_id %s)", ctx.spinner and "Neovim request" or "Neovim context", ctx.id)
       .. "\n"
-      .. context.render_brief(snapshot, ctx.instruction or "(none: the agent asked where the user is)", {
-        can_rename = lsp.can_rename(snapshot.bufnr),
-        code_actions = ctx.code_actions,
-        servers = servers,
-      }, range or M.config.context_lines, vim.fn.getcwd())
+      .. context.render_brief(
+        snapshot,
+        ctx.instruction or "(none: the agent asked where the user is)",
+        range or M.config.context_lines,
+        vim.fn.getcwd()
+      )
   end
   local body = context.render(snapshot, ctx.instruction or "(none: the agent asked where the user is)", {
     can_rename = lsp.can_rename(snapshot.bufnr),

@@ -132,6 +132,28 @@ H.test("the prompt opens right below the cursor and <CR> sends it", function()
   H.eq({ "local a = 1", "local b = 2", "local c = 3" }, H.lines(buf))
 end)
 
+H.test("the prompt takes several lines: <C-j> breaks the line, the box grows, <CR> sends", function()
+  local buf = H.buffer({ "local a = 1" }, "lua")
+  fake_agent({ actions = { { type = "message", text = "ok" } } })
+  agent_mode.configure({ keymap = "<F5>" })
+  local code_win = vim.api.nvim_get_current_win()
+  local input = require("agent_mode.input")
+  -- One step: H.type leaves insert mode after each one.
+  H.type("<F5>", "Afirst line<C-j>second line")
+  local win = input.win()
+  H.truthy(win, "the prompt is open")
+  H.eq({ "first line", "second line" }, vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(win), 0, -1, false))
+  H.eq(2, vim.api.nvim_win_get_height(win), "the box grew to two rows")
+  H.type("<CR>")
+  H.truthy(vim.wait(5000, function()
+    return #agent_mode.requests() == 0 and agent_mode.last and agent_mode.last.instruction == "first line\nsecond line"
+  end, 20), "sent both lines: " .. vim.inspect(agent_mode.last and agent_mode.last.instruction))
+  H.contains(sent_prompt(), "first line\nsecond line")
+  H.truthy(vim.wait(500, function() return vim.api.nvim_get_current_win() == code_win end), "back in the code")
+  H.contains(require("agent_mode.answer").list(buf)[1].lines[1], "first line …", "titled with the first line")
+  agent_mode.dismiss(true)
+end)
+
 H.test("<Esc> in the prompt cancels without asking anything", function()
   H.buffer({ "x" })
   local code_win = vim.api.nvim_get_current_win()
@@ -760,8 +782,7 @@ H.test("a paired agent (as pi-nvim pairs) takes requests until it goes away", fu
   H.truthy(id, replies[3].text)
   -- The intro came once, with the pairing; the request is brief.
   H.contains(replies[2].text, "Requests from Neovim come in brief")
-  H.contains(replies[3].text, "Neovim request (context_id " .. id .. ")\nInstruction: what is a?\n")
-  H.truthy(#replies[3].text < 200, "brief: " .. #replies[3].text .. " bytes:\n" .. replies[3].text)
+  H.eq("Neovim request (context_id " .. id .. ")\n[unnamed buffer]:1:7\n1 | local a = 1\n^ what is a?", replies[3].text)
   -- pi answered in words only; pi-nvim finishes with that reply.
   send(4, "tools/call", { name = "finish", arguments = { context_id = id, reply = "a is **1**." } })
   H.truthy(vim.wait(10000, function() return done end, 20), "the request finished")

@@ -136,14 +136,17 @@ local function numbered_lines(snapshot, first, last)
 end
 
 --- A request in a few lines, for an agent that has seen one before in the
---- same conversation and knows the setup: the instruction, where it is,
---- what is available, and the lines. Everything else is in get_context.
+--- same conversation and knows the setup: where it is, the lines, and the
+--- instruction under them. Everything else is in get_context.
+---
+---   packages/miniflare/src/plugins/artifacts/events.ts:44:6
+---   44 |        subscription.namespace === undefined ||
+---   ^ huh?
 --- @param snapshot table from M.capture
 --- @param instruction string
---- @param capabilities { can_rename: boolean, code_actions: table[], servers: string[] }
 --- @param range { first: integer, last: integer }|integer as in M.render
 --- @param cwd string paths are shown relative to it
-function M.render_brief(snapshot, instruction, capabilities, range, cwd)
+function M.render_brief(snapshot, instruction, range, cwd)
   local first, last
   if type(range) == "table" then
     first, last = math.max(1, range.first), math.min(#snapshot.lines, range.last)
@@ -154,32 +157,12 @@ function M.render_brief(snapshot, instruction, capabilities, range, cwd)
   if cwd and vim.startswith(path, cwd .. "/") then
     path = path:sub(#cwd + 2)
   end
-  local facts = { string.format("%s:%d:%d", path, snapshot.position.row, snapshot.position.col + 1) }
-  if snapshot.filetype ~= "" then
-    facts[#facts + 1] = snapshot.filetype
+  local width = #tostring(last)
+  local out = { string.format("%s:%d:%d", path, snapshot.position.row, snapshot.position.col + 1) }
+  for row = first, last do
+    out[#out + 1] = string.format("%" .. width .. "d | %s", row, snapshot.lines[row])
   end
-  if snapshot.modified then
-    facts[#facts + 1] = "unsaved"
-  end
-  if snapshot.selection then
-    facts[#facts + 1] = string.format("selected %d-%d", snapshot.selection.start_row, snapshot.selection.end_row)
-  end
-  facts[#facts + 1] = string.format("%d lines", #snapshot.lines)
-  if capabilities.servers and #capabilities.servers > 0 then
-    facts[#facts + 1] = "lsp " .. table.concat(capabilities.servers, ",")
-  end
-  if capabilities.can_rename then
-    facts[#facts + 1] = "rename ok"
-  end
-  if #capabilities.code_actions > 0 then
-    facts[#facts + 1] = #capabilities.code_actions .. " code actions"
-  end
-  local out = { "Instruction: " .. instruction, table.concat(facts, " · ") }
-  for _, d in ipairs(snapshot.diagnostics) do
-    local names = { "error", "warning", "info", "hint" }
-    out[#out + 1] = string.format("%s: %s", names[d.severity] or "note", d.message:gsub("\n.*", ""))
-  end
-  out[#out + 1] = numbered_lines(snapshot, first, last)
+  out[#out + 1] = "^ " .. instruction
   return table.concat(out, "\n")
 end
 
