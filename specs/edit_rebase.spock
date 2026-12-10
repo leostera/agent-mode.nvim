@@ -202,7 +202,7 @@ impl State {
 
     // Reachability check: a rebased edit can still apply after a line is inserted.
     fn shifted_edit_can_apply() -> Temporal {
-        possibly(|s: State| s.buf.len() > INIT_LINES && (any r: Req { s.req[r] == Applied }))
+        possibly(|s: State| s.buf.len() > INIT_LINES && (exists r: Req { s.req[r] == Applied }))
     }
 }
 

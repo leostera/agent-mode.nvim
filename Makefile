@@ -30,7 +30,7 @@ typecheck:
 # Check Spock formal specifications (concrete models, bug models, and unbounded proofs).
 SPOCK ?= spock
 spock:
-	$(SPOCK) test specs/
+	$(SPOCK) check specs/
 
 # Check SemGuard semantic rules.
 SEMGUARD ?= semguard

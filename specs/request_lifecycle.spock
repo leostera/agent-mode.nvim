@@ -36,7 +36,7 @@ impl State {
     }
 
     fn has_attached_agent(self) -> Bool {
-        self.paired != None || (any a: Agent { a in self.listeners })
+        self.paired != None || (exists a: Agent { a in self.listeners })
     }
 
     fn is_finished(rs: ReqState) -> Bool {
@@ -204,7 +204,7 @@ impl State {
         } else {
             self.listeners - {old}
         };
-        let still_listening = any b: Agent { b in remaining_listeners };
+        let still_listening = exists b: Agent { b in remaining_listeners };
         let cancel_flight = !still_listening || self.attached_agent == Some(old);
         let req_after = if still_listening {
             if cancel_flight {
@@ -231,7 +231,7 @@ impl State {
         require a in self.alive;
         require self.paired == Some(a);
         let listeners_after = self.listeners - {a};
-        let has_agent = any b: Agent { b in listeners_after };
+        let has_agent = exists b: Agent { b in listeners_after };
         let cancel_flight = self.attached_agent == Some(a);
         let req_after = {
             r -> if cancel_flight && self.req[r] == WithPaired {
@@ -261,7 +261,7 @@ impl State {
         require a in self.alive;
         require self.paired != Some(a);
         let listeners_after = self.listeners - {a};
-        let has_agent = self.paired != None || (any b: Agent { b in listeners_after });
+        let has_agent = self.paired != None || (exists b: Agent { b in listeners_after });
         let cancel_orphan = !has_agent && !BUG_UNPAIR_KEEPS_WAITERS;
         let cancel_flight = self.attached_agent == Some(a) && !BUG_UNPAIR_KEEPS_WAITERS;
         let req_after = {
